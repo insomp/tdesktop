@@ -6,8 +6,9 @@ import secrets
 import ssl
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from hub import Hub, initialize
+from hub import Hub, ensure_running, initialize, serve
 import wire as w
 
 
@@ -82,6 +83,41 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(result), {'reply'})
         self.assertTrue(result['reply'].startswith('OK '))
         return bytes.fromhex(result['reply'][3:])
+
+    async def test_ensure_reuses_running_service_and_invitations(self):
+        first, _ = self.hub.accounts.new_pair()
+        certificate = (self.root / 'server.pem').read_bytes()
+        with patch('hub.subprocess.Popen') as start:
+            await asyncio.gather(*(asyncio.to_thread(ensure_running, self.root, self.port, 60)
+                                   for _ in range(2)))
+            start.assert_not_called()
+        self.assertEqual(certificate, (self.root / 'server.pem').read_bytes())
+        async with self.connect() as call:
+            self.assertEqual(await call('status'), {'service': 'desktop-chat'})
+            self.assertEqual(await call('status', token='unexpected'), {'error': 'format'})
+            await self.register(call, first, 'new_member')
+
+    async def test_ensure_preserves_incomplete_state(self):
+        partial = self.root.parent / 'partial'
+        partial.mkdir(mode=0o700)
+        marker = partial / 'server.pem'
+        marker.write_bytes(b'original')
+        with self.assertRaises(ValueError):
+            await asyncio.to_thread(ensure_running, partial, self.port, 60)
+        self.assertEqual(marker.read_bytes(), b'original')
+        self.assertEqual(list(partial.iterdir()), [marker])
+        for port, idle in ((0, 60), (65536, 60), (self.port, 59)):
+            with self.assertRaises(ValueError):
+                ensure_running(self.root, port, idle)
+
+    async def test_idle_service_closes_listener(self):
+        await self.stop()
+        try:
+            await asyncio.wait_for(serve(Hub(self.root), self.port, idle=.15), timeout=5)
+            with self.assertRaises(ConnectionRefusedError):
+                await asyncio.open_connection('127.0.0.1', self.port)
+        finally:
+            await self.start()
 
     async def test_untrusted_certificate(self):
         other = self.root.parent / 'unrelated'
@@ -173,6 +209,28 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(messages[8:12], w.ints(1))
                 self.assertIn(w.string(text), messages)
                 self.assertNotIn(w.string(hidden), messages)
+
+    async def test_wakeup_does_not_cross_pairs_or_revoked_sessions(self):
+        a, b = self.hub.accounts.new_pair()
+        c, d = self.hub.accounts.new_pair()
+        async with self.connect() as call, self.connect() as listen:
+            sender = await self.register(call, a, 'pair_one')
+            receiver = await self.register(call, b, 'contact_one')
+            outsider = await self.register(call, c, 'pair_two')
+            await self.register(call, d, 'contact_two')
+            waiting = asyncio.create_task(listen('watch', token=receiver))
+            for _ in range(100):
+                if self.hub._watchers:
+                    break
+                await asyncio.sleep(.02)
+            self.assertTrue(self.hub._watchers)
+            await self.rpc(call, outsider, send(101, 'Unrelated'))
+            await asyncio.sleep(.1)
+            self.assertFalse(waiting.done())
+            self.assertEqual(await call('logout', token=receiver), {'ok': True})
+            await self.rpc(call, sender, send(101, 'After logout'))
+            self.assertEqual(await asyncio.wait_for(waiting, 2), {'error': 'denied'})
+            self.assertFalse(self.hub._watchers)
 
     async def test_enforce_revocation_on_open_connections(self):
         a, b = self.hub.accounts.new_pair()

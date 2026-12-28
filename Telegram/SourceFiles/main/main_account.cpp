@@ -10,6 +10,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_updates.h"
 #include "base/platform/base_platform_info.h"
 #include "core/application.h"
+#ifdef TDESKTOP_LOCAL_LAB
+#include "core/local_login.h"
+#endif
 #include "data/data_changes.h"
 #include "data/data_session.h"
 #include "main/main_app_config.h"
@@ -494,6 +497,13 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 #ifdef TDESKTOP_LOCAL_LAB
 	const auto actor = MTP::LocalLab::Actor();
 	const auto ada = (actor == 101);
+	const auto handle = Core::LocalChatUsername();
+	const auto firstName = handle.isEmpty()
+		? (ada ? u"Ada"_q : u"Bo"_q)
+		: handle;
+	const auto username = handle.isEmpty()
+		? (ada ? u"local_ada"_q : u"local_bo"_q)
+		: handle;
 	using Flag = MTPDuser::Flag;
 	createSession(MTP_user(
 		MTP_flags(Flag::f_self
@@ -502,9 +512,9 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 			| Flag::f_stories_unavailable),
 		MTP_long(actor),
 		MTPlong(),
-		MTP_string(ada ? "Ada" : "Bo"),
+		MTP_string(firstName),
 		MTPstring(),
-		MTP_string(ada ? "local_ada" : "local_bo"),
+		MTP_string(username),
 		MTPstring(),
 		MTPUserProfilePhoto(),
 		MTPUserStatus(),

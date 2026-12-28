@@ -14,6 +14,11 @@ import tempfile
 
 from bridge import MAX_LINE
 from chat import check_binary, desktop_env
+from wire import SEND, tag
+
+
+SEND_PREFIX = tag(SEND).hex()
+RPC_TIMEOUT = 2.1  # Leave time for the Unix bridge's 2.5 s deadline.
 
 
 class Rejected(Exception):
@@ -38,6 +43,7 @@ class Connection:
         if not 1 <= port <= 65535:
             raise ValueError('Invalid port.')
         self.port = port
+        self._certificate = certificate
         self.ssh = ssh
         self._executable = 'ssh.exe' if windows_ssh else 'ssh'
         self._process = None
@@ -49,13 +55,16 @@ class Connection:
         self._token = None
         self.revoked = asyncio.Event()
 
-    async def close(self):
+    async def close(self, *, abort=False):
         if self._writer is not None:
             writer = self._writer
             self._reader = self._writer = None
-            writer.close()
-            with suppress(OSError, asyncio.TimeoutError):
-                await asyncio.wait_for(writer.wait_closed(), 0.5)
+            if abort:
+                writer.transport.abort()
+            else:
+                writer.close()
+                with suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(writer.wait_closed(), 0.5)
         for task in self._pipes:
             task.cancel()
         await asyncio.gather(*self._pipes, return_exceptions=True)
@@ -64,7 +73,10 @@ class Connection:
             process, self._process = self._process, None
             if process.returncode is None:
                 with suppress(ProcessLookupError):
-                    process.terminate()
+                    if abort:
+                        process.kill()
+                    else:
+                        process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), 1)
             except asyncio.TimeoutError:
@@ -103,20 +115,37 @@ class Connection:
             raise ConnectionError('Incomplete server reply.')
         response = json.loads(line)
         if not isinstance(response, dict):
-            raise ConnectionError('Unexpected server reply.')
+            raise ValueError('Unexpected server reply.')
         return response
 
+    async def _send_message(self, request):
+        # A committed send may lose its reply, so retry the same random_id.
+        try:
+            return await asyncio.wait_for(self._exchange(request), RPC_TIMEOUT / 2)
+        except (ConnectionError, ssl.SSLEOFError, asyncio.TimeoutError):
+            if self._writer is None:
+                raise
+            await self.close(abort=True)
+            return await self._exchange(request)
+
     async def request(self, op, **fields):
+        timeout = RPC_TIMEOUT if op == 'rpc' else 20
+        return await asyncio.wait_for(self._request(op, fields), timeout)
+
+    async def _request(self, op, fields):
         async with self._lock:
             if op not in ('login', 'register'):
                 if not self._token:
                     raise Rejected('Sign in first.')
                 fields['token'] = self._token
+            request = dict(op=op, **fields)
             try:
-                response = await asyncio.wait_for(
-                    self._exchange(dict(op=op, **fields)), 1.9 if op == 'rpc' else 20)
+                if op == 'rpc' and fields.get('body', '')[:8].lower() == SEND_PREFIX:
+                    response = await self._send_message(request)
+                else:
+                    response = await self._exchange(request)
             except (OSError, ValueError, asyncio.TimeoutError, asyncio.CancelledError):
-                await self.close()
+                await self.close(abort=True)
                 raise
             if response.get('error') == 'denied':
                 if self._token:
@@ -134,6 +163,25 @@ class Connection:
                 self._token = None
                 self.revoked.set()
             return response
+
+    async def notifications(self):
+        listener = Connection(self._certificate, self.port, ssh=self.ssh,
+                              windows_ssh=self._executable == 'ssh.exe')
+        listener._token = self._token
+        try:
+            while self._token and not self.revoked.is_set():
+                try:
+                    answer = await listener.request('watch')
+                except Rejected:
+                    self.revoked.set()
+                    return
+                except (OSError, ValueError, asyncio.TimeoutError):
+                    await asyncio.sleep(2)
+                    continue
+                if answer.get('changed'):
+                    yield True
+        finally:
+            await listener.close()
 
     async def finish(self):
         if self._token:

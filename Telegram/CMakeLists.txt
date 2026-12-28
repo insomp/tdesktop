@@ -2989,6 +2989,14 @@ else()
     )
 endif()
 
+if (TDESKTOP_LOCAL_LAB)
+    nice_target_sources(Telegram ${src_loc}
+    PRIVATE
+        core/local_login.cpp
+        core/local_login.h
+    )
+endif()
+
 if (TDESKTOP_L10N_CAPTURE)
     include(${TDESKTOP_L10N_CAPTURE}/capture.cmake)
 endif()

@@ -2,31 +2,36 @@
 import argparse
 import asyncio
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+import fcntl
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sqlite3
 import ssl
 import stat
 import subprocess
+import sys
 import time
 
 from accounts import Accounts, AccountError
 from bridge import MAX_LINE, dispatch
 from service import Lab
-from wire import profiles
+from wire import READ, SEND, profiles, tag
 
 
 PORT = 17443
 FIELDS = {
+    'status': set(),
     'register': {'username', 'password', 'invite'},
     'login': {'username', 'password'},
     'me': {'token'},
     'logout': {'token'},
     'logout_all': {'token'},
     'rpc': {'token', 'body'},
+    'watch': {'token'},
 }
 
 
@@ -69,6 +74,8 @@ class Hub:
         self._authentication = asyncio.Semaphore(2)
         self._attempts = deque()
         self._clients = set()
+        self._watchers = {}
+        self.last_activity = time.monotonic()
 
     async def start(self, port=PORT):
         return await asyncio.start_server(
@@ -87,12 +94,29 @@ class Hub:
             token = await asyncio.to_thread(action, **fields)
         return {'token': token}
 
+    async def watch(self, token, pair):
+        event = asyncio.Event()
+        group = self._watchers.setdefault(pair, set())
+        group.add(event)
+        try:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(event.wait(), 10)
+            self.accounts.resolve(token)
+            return {'changed': event.is_set()}
+        finally:
+            group.discard(event)
+            if not group:
+                del self._watchers[pair]
+
     async def request(self, data, room):
         if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
             raise ValueError()
         op = data.pop('op', None)
         if op not in FIELDS or set(data) != FIELDS[op]:
             raise ValueError()
+        if op == 'status':
+            self.last_activity = time.monotonic()
+            return {'service': 'desktop-chat'}
         if op in ('register', 'login'):
             return await self.authenticate(op, data)
         token = data['token']
@@ -103,10 +127,13 @@ class Hub:
                 self.accounts.revoke(token)
             return {'ok': True}
         user = self.accounts.resolve(token)
+        self.last_activity = time.monotonic()
         if op == 'me':
             return {'actor': user.actor, 'username': user.username, 'other': user.other}
         if not user.other:
             return {'error': 'waiting'}
+        if op == 'watch':
+            return await self.watch(token, user.pair)
         body = data['body'].encode('ascii')
         if not 0 < len(body) <= MAX_LINE - 5:
             raise ValueError()
@@ -114,10 +141,14 @@ class Hub:
             while room:
                 room.popitem()[1].close()
             path = self.rooms / f'{user.pair}.sqlite3'
-            room[user.pair] = Lab(path, pinned=True)
+            room[user.pair] = Lab(path, pinned=True, sends_per_minute=60)
         with profiles(user.actor, user.username, user.other):
             reply = dispatch(room[user.pair], str(user.actor).encode() + b' ' + body + b'\n',
                              selected=user.actor)
+        if reply.startswith(b'OK ') and body[:8].lower() in (
+                tag(SEND).hex().encode(), tag(READ).hex().encode()):
+            for event in self._watchers.get(user.pair, ()):
+                event.set()
         return {'reply': reply.decode('ascii')}
 
     async def client(self, reader, writer):
@@ -137,6 +168,8 @@ class Hub:
                     answer = {'error': 'format'}
                 except (sqlite3.Error, OSError):
                     answer = {'error': 'unavailable'}
+                if writer.is_closing() or reader.at_eof():
+                    break
                 writer.write(json.dumps(answer, separators=(',', ':')).encode() + b'\n')
                 await asyncio.wait_for(writer.drain(), timeout=5)
         except (OSError, asyncio.TimeoutError, ValueError):
@@ -150,26 +183,89 @@ class Hub:
                 await asyncio.wait_for(writer.wait_closed(), timeout=2)
 
     def disconnect(self):
+        for group in self._watchers.values():
+            for event in group:
+                event.set()
         for writer in self._clients:
             writer.close()
 
 
-async def serve(hub, port):
+async def serve(hub, port, idle=0):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     async with await hub.start(port) as server:
         print(f'Listening on 127.0.0.1:{server.sockets[0].getsockname()[1]}', flush=True)
-        await stop.wait()
+        while not stop.is_set():
+            if idle:
+                remaining = idle - (time.monotonic() - hub.last_activity)
+                if remaining <= 0:
+                    break
+            else:
+                remaining = None
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), remaining)
         hub.disconnect()
+
+
+@contextmanager
+def closing_fd(root):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def ensure_running(root, port, idle):
+    if not 1 <= port <= 65535 or idle < 60:
+        raise ValueError('Use a fixed port and an idle timeout of at least 60 seconds.')
+    private_directory(root)
+    with closing_fd(root) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not any(root.iterdir()):
+            initialize(root)
+        if not (root / 'accounts.sqlite3').is_file():
+            raise ValueError('Missing account database. Restore the complete service state.')
+        context = ssl.create_default_context(cafile=str(root / 'server.pem'))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+
+        def running():
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=3) as channel:
+                    with context.wrap_socket(channel, server_hostname='localhost') as secured:
+                        secured.sendall(b'{"op":"status"}\n')
+                        with secured.makefile('rb') as reply:
+                            return json.loads(reply.readline(128)) == {'service': 'desktop-chat'}
+            except ConnectionRefusedError:
+                return False
+
+        if running():
+            return
+        child = subprocess.Popen(
+            [sys.executable, '-B', str(Path(__file__).resolve()), 'serve',
+             '--state', str(root), '--port', str(port), '--idle', str(idle)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True)
+        for _ in range(100):
+            time.sleep(.05)
+            if child.poll() is not None:
+                break
+            if running():
+                return
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        raise RuntimeError('Service did not start.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('init', 'invite', 'serve'))
+    parser.add_argument('action', choices=('init', 'invite', 'serve', 'ensure'))
     parser.add_argument('--state', required=True, type=Path)
     parser.add_argument('--port', type=int, default=PORT)
+    parser.add_argument('--idle', type=int, help='stop after this many idle seconds')
     args = parser.parse_args()
     root = args.state.absolute()
     os.umask(0o077)
@@ -177,14 +273,16 @@ def main():
         if args.action == 'init':
             initialize(root)
             print(f'Share only the public certificate at {root / "server.pem"}')
+        elif args.action == 'ensure':
+            ensure_running(root, args.port, args.idle if args.idle is not None else 1800)
         elif args.action == 'invite':
             if not (root / 'accounts.sqlite3').is_file():
                 parser.error('initialize the server first')
             for invite in Accounts(root / 'accounts.sqlite3').new_pair():
                 print(invite)
         else:
-            asyncio.run(serve(Hub(root), args.port))
-    except (ValueError, OSError, subprocess.CalledProcessError, sqlite3.Error) as error:
+            asyncio.run(serve(Hub(root), args.port, args.idle or 0))
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, sqlite3.Error) as error:
         parser.exit(1, f'Could not run the service. {error}\n')
 
 

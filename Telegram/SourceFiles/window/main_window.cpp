@@ -6,6 +6,9 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/main_window.h"
+#ifdef TDESKTOP_LOCAL_LAB
+#include "core/local_login.h"
+#endif
 #include "mtproto/local_lab.h"
 
 #include "api/api_updates.h"
@@ -67,6 +70,11 @@ namespace Window {
 namespace {
 
 [[nodiscard]] QString LocalChatTitle() {
+#ifdef TDESKTOP_LOCAL_LAB
+	if (const auto name = Core::LocalChatUsername(); !name.isEmpty()) {
+		return u"@%1 · Desktop Chat"_q.arg(name);
+	}
+#endif
 	return (MTP::LocalLab::Actor() == 101)
 		? u"Ada · Local chat"_q
 		: u"Bo · Local chat"_q;

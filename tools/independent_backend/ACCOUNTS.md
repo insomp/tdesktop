@@ -2,7 +2,15 @@
 
 This is an invitation-only test service for one-to-one text chat. It reuses the [local-only Linux Desktop build](README.md#build-and-run-on-linux-x86-64). Use Python 3.10 or later with SQLite, scrypt and TLS 1.3 support. The server also uses the OpenSSL command-line tool. Run the examples from the repository root. Use test accounts and messages only.
 
-## Try both windows
+## Use the native sign-in screen
+
+Open the configured Desktop Chat shortcut. Choose **Create an account** and enter your username, invitation code and a unique test passphrase twice. The first person sees a waiting screen until the second joins. Choose **Use a different account** to leave the waiting screen. Your registered account remains available for later sign-in.
+
+For an existing account, enter the username and passphrase and choose **Sign in**. The window title identifies your account. The conversation header identifies the other person. Select the pinned conversation, type plain text and press Enter. Ctrl+Q ends this session. To end every session of one account, open a fresh sign-in window and choose **Sign out all devices**.
+
+The forms are part of the Desktop executable. The launcher receives each request over a private local socket. It opens the messaging socket after the service authenticates the account and confirms both memberships. The launcher keeps session tokens out of the Desktop command line and environment.
+
+## Try both windows with disposable accounts
 
 On a Linux test desktop with the local-only binary, this command starts a temporary loopback service, registers two sample accounts, signs both out, signs them back in and opens the two chat windows.
 
@@ -28,31 +36,30 @@ The server binds to 127.0.0.1 on port 17443. In another server terminal, issue a
 python3 -B tools/independent_backend/hub.py invite --state "$HOME/desktop-chat-test"
 ```
 
-On each Linux client, obtain **only** the server's public `server.pem` using a trusted channel. Keep the private key and database on the server. Start a terminal in the checkout. For a server on the same machine, use the following command with the correct path to the certificate.
+For operator-managed startup, the alternate `ensure` command initializes an empty private state directory, starts a loopback service if necessary and checks its TLS identity. The default idle timeout for that service is 1,800 seconds. The foreground `serve` command above keeps running until stopped unless an idle timeout is supplied.
 
 ```sh
-python3 -B tools/independent_backend/signin.py register \
+python3 -B tools/independent_backend/hub.py ensure --state "$HOME/desktop-chat-test" --idle 1800
+```
+
+On each Linux client, obtain **only** the server's public `server.pem` using a trusted channel. Keep the private key and database on the server. Configure the following launcher as a desktop shortcut with absolute paths. It opens the native sign-in screen and requires a current local-only build.
+
+```sh
+python3 -B tools/independent_backend/desktop.py \
   --desktop out/Debug/Telegram --cert /path/to/server.pem
 ```
 
 For a server on another machine, append `--ssh test-host` to each client command. Use an existing, verified OpenSSH alias with noninteractive authentication and permission to forward to the service. This uses [OpenSSH standard input and output forwarding](https://man.openbsd.org/ssh.1#W). From WSL with a Windows SSH alias, also pass `--windows-ssh`. The client checks the service certificate inside the tunnel. Select a different port with `--port` on both server and clients if needed. Never give a tester shell access to the server operator's account. Anyone who can read its data directory can read all histories.
 
-Register in the terminal. Start your username with a lowercase letter, use 4–24 lowercase letters, digits or underscores, and choose a unique test passphrase of 15–128 characters. The first user waits for the other invitation. Once both have joined, each sees the other user's name and an empty pinned conversation in Desktop. The original binary labels its two window slots Ada and Bo. The signed-in account and its contact are identified in the terminal and in the app's profile and chat views.
-
-Reopen the conversation later with `login`. To revoke all sessions belonging to the signed-in username, run `logout-all` and confirm your credentials.
-
-```sh
-python3 -B tools/independent_backend/signin.py login \
-  --desktop out/Debug/Telegram --cert /path/to/server.pem
-python3 -B tools/independent_backend/signin.py logout-all --cert /path/to/server.pem
-```
+Use a username of 4–24 lowercase ASCII letters, digits or underscores starting with a letter. Choose a passphrase of 15–128 characters. The older terminal workflow in `signin.py` remains available for compatibility.
 
 ## What the service enforces
 
 - Each session has a random token held in launcher memory. The server stores token and invite digests. It checks the token on each request and selects the actor and conversation database. Clients cannot supply a pair ID or choose another actor. A private Unix socket connects each Desktop process to its own launcher. The launcher carries the session over TLS 1.3.
 - The account store derives password verifiers with a unique salt and [scrypt](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt). Five failed attempts per username trigger throttling within a minute. The server also limits authentication attempts and concurrent password checks.
-- Clean exit revokes that device's token. If the client loses connectivity during sign-out, use `logout-all` after reconnecting. Otherwise tokens expire after 30 days. When an active client receives a session rejection, it closes its window. Desktop normally polls every half second.
-- Each pair has a separate SQLite file. Text, history, read state and retry identifiers persist across server restarts. Retrying the same send with the same identifier is idempotent. If a connection fails before an acknowledgment, check the history before manually resending.
+- Clean exit revokes that device's token. If connectivity fails during sign-out, use **Sign out all devices** after reconnecting. Otherwise tokens expire after 30 days. A rejected session closes the affected window.
+- The service wakes connected members after writes. Desktop fetches changes using its update cursor, with a half-second fallback poll. Each pair has a separate SQLite file. Text, history, read state and retry identifiers persist across server restarts.
+- If the reply to a send is lost, the client tries once more within a shared deadline using the same message identifier. A repeated request returns the stored result. If both attempts fail, check the history before manually resending.
 
 ## Limits
 
@@ -61,6 +68,8 @@ The server stores readable messages until the operator removes the test state. T
 This pilot assumes trusted devices and a trusted server operator. Do not use it for sensitive messages or expose the server on a public interface. Unsupported Desktop features can still appear in the UI, and their calls fail locally.
 
 ## Checks
+
+See [the repeatable test plan](TESTING.md) for native UI acceptance tests, security boundaries and the service's test data policy.
 
 ```sh
 python3 -B -m unittest discover -s tools/independent_backend

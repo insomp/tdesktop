@@ -7,6 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_updates.h"
 
+#ifdef TDESKTOP_LOCAL_LAB
+#include <QtNetwork/QLocalSocket>
+#endif
+
 #include "api/api_ai_compose_styles.h"
 #include "api/api_authorizations.h"
 #include "api/api_chat_participants.h"
@@ -286,6 +290,25 @@ Updates::Updates(not_null<Main::Session*> session)
 	}, _lifetime);
 
 	requestInitialState();
+
+#ifdef TDESKTOP_LOCAL_LAB
+	if (!qEnvironmentVariableIsEmpty("TDESKTOP_LAB_LOGIN")) {
+		const auto socket = new QLocalSocket();
+		_lifetime.add([socket] {
+			socket->disconnect();
+			socket->deleteLater();
+		});
+		QObject::connect(socket, &QLocalSocket::connected, socket, [=] {
+			socket->write("{\"op\":\"watch\"}\n");
+		});
+		QObject::connect(socket, &QLocalSocket::readyRead, socket, [=] {
+			if (!socket->readAll().isEmpty() && _ptsWaiter.current()) {
+				getDifference();
+			}
+		});
+		socket->connectToServer(qEnvironmentVariable("TDESKTOP_LAB_LOGIN"));
+	}
+#endif
 
 	using namespace rpl::mappers;
 	session->changes().peerUpdates(

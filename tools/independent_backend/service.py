@@ -5,7 +5,9 @@ import wire as w
 
 
 class Lab:
-    def __init__(self, path=':memory:', clock=time.time, *, welcome=False, pinned=False):
+    def __init__(self, path=':memory:', clock=time.time, *, welcome=False, pinned=False,
+                 sends_per_minute=None):
+        self.sends_per_minute = sends_per_minute
         self.pinned = pinned
         self.clock = clock
         self.db = db = sqlite3.connect(path)
@@ -55,6 +57,12 @@ class Lab:
                 "SELECT pts FROM events WHERE uid=? AND mid=? AND kind='new'",
                 (actor, mid)).fetchone()[0]
         else:
+            if self.sends_per_minute:
+                cutoff = self.db.execute(
+                    'SELECT stamp FROM messages WHERE src=? ORDER BY mid DESC LIMIT 1 OFFSET ?',
+                    (actor, self.sends_per_minute - 1)).fetchone()
+                if cutoff and cutoff['stamp'] > now - 60:
+                    raise PermissionError('send rate exceeded')
             mid = self.db.execute(
                 'INSERT INTO messages(src,dst,rid,body,stamp,silent) VALUES (?,?,?,?,?,?)',
                 (actor, dst, rid, body, now, silent)).lastrowid

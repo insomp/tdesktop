@@ -24,6 +24,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QLibraryInfo>
 
 #ifdef TDESKTOP_LOCAL_LAB
+#include "core/local_login.h"
 #include "mtproto/local_lab.h"
 #include <QtCore/QTemporaryDir>
 #include <cstdio>
@@ -396,14 +397,17 @@ int Launcher::exec() {
 	const auto db = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_DB"));
 	const auto socket = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_SOCKET"));
 	const auto useSocket = !qEnvironmentVariableIsEmpty("TDESKTOP_LAB_SOCKET");
-	const auto actor = MTP::LocalLab::Actor();
-	if ((actor != 101 && actor != 202)
+	const auto login = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_LOGIN"));
+	const auto signingIn = !qEnvironmentVariableIsEmpty("TDESKTOP_LAB_LOGIN");
+	const auto actor = signingIn ? 0 : MTP::LocalLab::Actor();
+	if ((!signingIn && actor != 101 && actor != 202)
+		|| (signingIn && (!useSocket || !login.isAbsolute() || !login.exists()))
 		|| !python.isAbsolute() || !python.isFile() || !python.isExecutable()
 		|| !bridge.isAbsolute() || !bridge.isFile()
 		|| (useSocket
-			? (!socket.isAbsolute() || !socket.exists())
+			? (!socket.isAbsolute() || (!signingIn && !socket.exists()))
 			: (!db.isAbsolute() || !db.isFile()))) {
-		std::fprintf(stderr, "Start the local build with tools/independent_backend/chat.py.\n");
+		std::fprintf(stderr, "Start with tools/independent_backend/desktop.py or chat.py.\n");
 		return 2;
 	}
 	auto profile = QTemporaryDir(QDir::tempPath() + u"/td-local-XXXXXX"_q);
@@ -724,6 +728,14 @@ int Launcher::executeApplication() {
 	Sandbox sandbox(arguments.count(), arguments.values());
 	Ui::MainQueueProcessor processor;
 	base::ConcurrentTimerEnvironment environment;
+#ifdef TDESKTOP_LOCAL_LAB
+	if (!qEnvironmentVariableIsEmpty("TDESKTOP_LAB_LOGIN")) {
+		if (!SignInToLocalChat()) {
+			return 0;
+		}
+		gKeyFile = u"local%1"_q.arg(MTP::LocalLab::Actor());
+	}
+#endif
 	return sandbox.start();
 }
 
