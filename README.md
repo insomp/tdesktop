@@ -1,4 +1,11 @@
-# [Telegram Desktop][telegram_desktop] – Official Messenger
+# Independent backend experiment
+
+This unofficial fork tests Telegram Desktop’s native request and response types
+against an independent, local messaging service. [Run the two-account test](tools/independent_backend/README.md).
+The normal Telegram executable still connects to Telegram. Use only the isolated test
+target for this experiment.
+
+## Upstream Telegram Desktop
 
 This is the complete source code and the build instructions for the official [Telegram][telegram] messenger desktop client, based on the [Telegram API][telegram_api] and the [MTProto][telegram_proto] secure protocol.
 
