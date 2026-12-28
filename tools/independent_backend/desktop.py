@@ -1,6 +1,7 @@
 """Launch one Desktop window with its native registration and sign-in dialog."""
 import argparse
 import asyncio
+from base64 import b64decode
 from contextlib import aclosing, suppress
 import json
 import mmap
@@ -12,7 +13,7 @@ import tempfile
 
 from bridge import MAX_LINE
 from chat import check_binary, desktop_env
-from signin import Connection, Rejected, SPACE_COMMAND_LIMIT, SPACE_REPLY_LIMIT, relay
+from signin import Connection, Rejected, SPACE_COMMAND_LIMIT, SPACE_REPLY_LIMIT, VOICE_LIMIT, relay
 
 
 FIELDS = {
@@ -24,10 +25,23 @@ FIELDS = {
     'watch': set(),
     'space_watch': set(),
     'spaces': {'command'},
+    'voice': set(),
 }
 NAME = re.compile('[a-z][a-z0-9_]{3,23}')
 LOGIN_LIMIT = 4096
 SPACE_FRAME_LIMIT = 2 * SPACE_COMMAND_LIMIT + 512
+VOICE_ACTIONS = {
+    'dial': set(), 'ping': set(),
+    'accept': {'id'}, 'decline': {'id'}, 'end': {'id'}, 'audio': {'id', 'data'},
+}
+VOICE_EVENTS = {
+    'ready': {'peer'}, 'ringing': {'id'}, 'incoming': {'id'}, 'connected': {'id'},
+    'ended': {'id', 'reason'}, 'audio': {'id', 'data'}, 'error': {'reason'}, 'pong': set(),
+}
+VOICE_REASONS = {
+    'error': {'offline', 'busy', 'limit', 'unavailable', 'invalid', 'denied'},
+    'ended': {'declined', 'ended', 'timeout', 'disconnected', 'cancelled', 'answered_elsewhere'},
+}
 
 
 class InvalidSpaceCommand(ValueError):
@@ -43,6 +57,49 @@ def unique_fields(items):
     if len(data) != len(items):
         raise ValueError()
     return data
+
+
+def voice_frame(line, *, server):
+    data = json.loads(line.decode('utf-8'), object_pairs_hook=unique_fields)
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        raise ValueError()
+    key, schema = ('event', VOICE_EVENTS) if server else ('action', VOICE_ACTIONS)
+    kind = data.get(key)
+    if kind not in schema or set(data) - {key} != schema[kind]:
+        raise ValueError()
+    if 'id' in data and not re.fullmatch('[0-9a-f]{32}', data['id']):
+        raise ValueError()
+    if 'reason' in data and data['reason'] not in VOICE_REASONS[kind]:
+        raise ValueError()
+    if kind == 'audio' and not 1 <= len(b64decode(data['data'], validate=True)) <= 1275:
+        raise ValueError()
+    return data
+
+
+async def voice_frames(reader, *, server):
+    # login.sock also handles large image requests. After switching protocols,
+    # never accumulate more than one small buffer, even for an unterminated line.
+    pending = bytearray()
+    loop = asyncio.get_running_loop()
+    while True:
+        deadline = loop.time() + 30
+        while b'\n' not in pending:
+            if len(pending) >= VOICE_LIMIT:
+                raise ValueError()
+            chunk = await asyncio.wait_for(
+                reader.read(VOICE_LIMIT - len(pending)), deadline - loop.time())
+            if not chunk:
+                return
+            pending.extend(chunk)
+        end = pending.index(b'\n') + 1
+        frame = voice_frame(pending[:end], server=server)
+        del pending[:end]
+        yield frame
+
+
+async def write_voice(writer, frame):
+    writer.write(json.dumps(frame, separators=(',', ':')).encode() + b'\n')
+    await asyncio.wait_for(writer.drain(), 2)
 
 
 def parse(line):
@@ -84,6 +141,8 @@ class Controller:
         self._auth = self._bridge = None
         self._spaces = None
         self._username = None
+        self._peer = None
+        self._voice = False
         self._lock = asyncio.Lock()
         self._active = asyncio.Event()
         self._stopping = False
@@ -147,6 +206,7 @@ class Controller:
         self._bridge = await asyncio.start_unix_server(
             lambda r, w: self.forward(actor, r, w), self.endpoint, limit=MAX_LINE)
         self.endpoint.chmod(0o600)
+        self._peer = other
         self._active.set()
         return {'status': 'ready', 'actor': actor, 'username': self._username, 'other': other}
 
@@ -236,6 +296,77 @@ class Controller:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def voice_session(self, channel, reader, writer):
+        ready = asyncio.get_running_loop().create_future()
+        writer.transport.set_write_buffer_limits(high=4 * VOICE_LIMIT, low=VOICE_LIMIT)
+
+        async def outbound():
+            try:
+                async for frame in voice_frames(reader, server=False):
+                    remote = await ready
+                    if self.connection.revoked.is_set():
+                        return
+                    await write_voice(remote, frame)
+            except (ValueError, RecursionError):
+                return {'event': 'error', 'reason': 'invalid'}
+
+        async def inbound():
+            source, remote = await channel.open_voice()
+            async for frame in voice_frames(source, server=True):
+                if self.connection.revoked.is_set():
+                    return
+                kind = frame['event']
+                if kind == 'error' and frame['reason'] == 'denied':
+                    self.connection.revoked.set()
+                    return frame
+                if not ready.done():
+                    if kind == 'error':
+                        return frame
+                    if kind != 'ready' or frame['peer'] != self._peer:
+                        raise ValueError()
+                    ready.set_result(remote)
+                elif kind == 'ready':
+                    raise ValueError()
+                await write_voice(writer, frame)
+            if not ready.done():
+                raise ConnectionError()
+
+        # Never replay an action or an Opus packet after a lost connection.
+        tasks = [asyncio.create_task(outbound()), asyncio.create_task(inbound()),
+                 asyncio.create_task(self.connection.revoked.wait())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if self.connection.revoked.is_set():
+                return {'event': 'error', 'reason': 'denied'}
+            for task in done:
+                result = task.result()
+                if result:
+                    return result
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def voice(self, reader, writer):
+        if self._stopping or not self._active.is_set() or self.connection.revoked.is_set():
+            return {'event': 'error', 'reason': 'denied'}
+        if self._voice:
+            return {'event': 'error', 'reason': 'busy'}
+        self._voice = True
+        try:
+            channel = self.connection.session_channel()
+            try:
+                return await self.voice_session(channel, reader, writer)
+            finally:
+                # Let a final hangup reach the peer on an ordinary UI disconnect.
+                await channel.close(abort=self._stopping or self.connection.revoked.is_set())
+        except Rejected:
+            return {'event': 'error', 'reason': 'denied'}
+        except (OSError, ValueError, RecursionError, asyncio.TimeoutError):
+            return {'event': 'error', 'reason': 'unavailable'}
+        finally:
+            self._voice = False
+
     async def client(self, reader, writer):
         if self._stopping:
             writer.close()
@@ -250,7 +381,11 @@ class Controller:
             except (ValueError, RecursionError, asyncio.TimeoutError):
                 response = error('invalid')
             else:
-                if op in ('watch', 'space_watch'):
+                if op == 'voice':
+                    response = await self.voice(reader, writer)
+                    if response is None:
+                        return
+                elif op in ('watch', 'space_watch'):
                     if self._active.is_set() and not self.connection.revoked.is_set():
                         await self.subscribe(op, reader, writer)
                         return

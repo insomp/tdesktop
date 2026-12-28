@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #ifdef TDESKTOP_LOCAL_LAB
 #include "core/local_login.h"
 #include "core/local_spaces.h"
+#include "core/local_voice.h"
 #endif
 #include "mtproto/local_lab.h"
 
@@ -597,6 +598,7 @@ void MainWindow::init() {
 #ifdef TDESKTOP_LOCAL_LAB
 	if (isPrimary() && !Core::LocalChatUsername().isEmpty()) {
 		Core::SetupLocalSpaces(body()->window());
+		Core::SetupLocalVoice(body()->window());
 	}
 #endif
 

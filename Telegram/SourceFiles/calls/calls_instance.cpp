@@ -6,6 +6,10 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "calls/calls_instance.h"
+#ifdef TDESKTOP_LOCAL_LAB
+#include "core/local_login.h"
+#include "core/local_voice.h"
+#endif
 
 #include "apiwrap.h"
 #include "base/platform/base_platform_file_utilities.h"
@@ -270,6 +274,12 @@ Instance::~Instance() {
 void Instance::startOutgoingCall(
 		not_null<UserData*> user,
 		StartOutgoingCallArgs args) {
+#ifdef TDESKTOP_LOCAL_LAB
+	if (!Core::LocalChatUsername().isEmpty()) {
+		Core::ShowLocalVoice();
+		return;
+	}
+#endif
 	if (activateCurrentCall()
 		|| (!args.isConfirmed && activateUnconfirmedCall(user))) {
 		return;

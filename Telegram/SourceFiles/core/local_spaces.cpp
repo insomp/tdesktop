@@ -130,6 +130,7 @@ QPushButton *Button(const QString &text, CallbackType callback) {
 			border: none; border-radius: 8px; padding: 9px 12px;
 		}
 		QPushButton:hover, QPushButton:focus { background: #e6f3fc; }
+		QPushButton:checked { color: white; background: #186fa5; }
 		QPushButton#primary { color: white; background: #197fc1; }
 		QPushButton#primary:hover { background: #146da7; }
 		QPushButton:disabled, QPushButton#primary:disabled { background: #c9d8e3; color: #536977; }
@@ -210,6 +211,35 @@ public:
 		header->addWidget(_options);
 		header->addWidget(Button(u"Refresh"_q, [=, this] { refresh(true); }));
 		right->addLayout(header);
+		_filters = new QWidget(this);
+		const auto search = new QHBoxLayout(_filters);
+		search->setContentsMargins(14, 0, 12, 10);
+		_find = new QLineEdit(_filters);
+		_find->setPlaceholderText(u"Search messages"_q);
+		_find->setClearButtonEnabled(true);
+		_find->setMaxLength(128);
+		search->addWidget(_find, 1);
+		search->addWidget(Button(u"Find"_q, [this] { applyFilter(); }));
+		_saved = Button(u"Saved"_q, [this] { applyFilter(); });
+		_saved->setCheckable(true);
+		_saved->setToolTip(u"Show my bookmarks in this conversation"_q);
+		search->addWidget(_saved);
+		search->addWidget(Button(u"All"_q, [this] {
+			const auto block = QSignalBlocker(_find);
+			_find->clear();
+			_saved->setChecked(false);
+			applyFilter();
+		}));
+		right->addWidget(_filters);
+		connect(_find, &QLineEdit::returnPressed, this, [this] { applyFilter(); });
+		connect(_find, &QLineEdit::textChanged, this, [this](const QString &text) {
+			if (!_switching && text.isEmpty() && !_query.isEmpty()) applyFilter();
+		});
+		const auto find = new QShortcut(QKeySequence::Find, this);
+		connect(find, &QShortcut::activated, this, [this] {
+			_find->setFocus();
+			_find->selectAll();
+		});
 		_status = Label(u""_q, u"padding: 7px 16px; color: #874515; background: #fff0de;"_q);
 		_status->setWordWrap(true);
 		_status->hide();
@@ -353,7 +383,7 @@ private:
 	}
 
 	[[nodiscard]] bool viewing() const {
-		return isVisible() && isActiveWindow() && !isMinimized() && atBottom();
+		return !filtering() && isVisible() && isActiveWindow() && !isMinimized() && atBottom();
 	}
 
 	[[nodiscard]] QString description(const Object &space) const {
@@ -439,7 +469,7 @@ private:
 		} else {
 			updateControls();
 			const auto last = _spaces.value(_id).value(u"last"_q).toInt();
-			if (_id && isVisible() && (_force || last > (_posts.empty() ? 0 : _posts.lastKey()))) {
+			if (_id && isVisible() && (_force || (!filtering() && last > _latest))) {
 				history();
 			}
 		}
@@ -449,6 +479,12 @@ private:
 		if (id == _id) return;
 		if (_spaces.contains(_id)) _drafts[_id] = { _text->toPlainText(), _image, _nonce };
 		_id = id;
+		_switching = true;
+		_find->clear();
+		_saved->setChecked(false);
+		_query.clear();
+		_savedOnly = _switching = false;
+		_latest = 0;
 		++_epoch;
 		_posts.clear();
 		_more = _loading = _reload = false;
@@ -470,9 +506,14 @@ private:
 		_detail->setText(_id ? description(space) + (owner ? u" · Owner"_q : QString()) : u"Private invitations only"_q);
 		_invite->setVisible(owner);
 		_options->setVisible(_id != 0);
-		_composer->setVisible(_id && (!channel || owner));
+		_filters->setVisible(_id != 0);
+		_filters->setEnabled(!_sending);
+		_composer->setVisible(_id && !filtering() && (!channel || owner));
 		_composer->setEnabled(!_sending);
-		_readOnly->setVisible(channel && !owner);
+		_readOnly->setVisible(filtering() || (channel && !owner));
+		_readOnly->setText(filtering()
+			? u"Filtered history · Choose All to return to the conversation."_q
+			: u"Only the channel owner can publish."_q);
 		_text->setPlaceholderText(channel ? u"Write a channel post…"_q : u"Write a message…"_q);
 		_send->setText(channel ? u"Publish"_q : u"Send"_q);
 		_photo->setVisible(!_image.isEmpty());
@@ -481,6 +522,44 @@ private:
 		_options->setEnabled(!_sending);
 	}
 
+	[[nodiscard]] bool filtering() const {
+		return _savedOnly || !_query.isEmpty();
+	}
+
+	void applyFilter() {
+		if (!_id || _sending) return;
+		_query = _find->text().trimmed();
+		_savedOnly = _saved->isChecked();
+		++_epoch;
+		_posts.clear();
+		_more = _loading = _reload = _jump = false;
+		updateControls();
+		status({});
+		history();
+		render(true);
+	}
+
+	void bookmark(int mid, bool saved) {
+		const auto epoch = _epoch;
+		Request(this, {
+			{ u"action"_q, u"bookmark"_q },
+			{ u"id"_q, _id },
+			{ u"post"_q, mid },
+			{ u"saved"_q, saved },
+		}, [=, this](const Object &result) {
+			if (epoch != _epoch || failed(result) || !_posts.contains(mid)) return;
+			if (_savedOnly && !saved) {
+				_posts.remove(mid);
+				if (_posts.isEmpty() && _more) {
+					applyFilter();
+					return;
+				}
+			} else {
+				_posts[mid].insert(u"saved"_q, saved);
+			}
+			render(false);
+		});
+	}
 
 	void history(int before = 0) {
 		if (_loading) {
@@ -489,28 +568,38 @@ private:
 		}
 		_loading = true;
 		const auto epoch = _epoch;
-		Request(this, {
-			{ u"action"_q, u"history"_q },
+		auto command = Object{
+			{ u"action"_q, filtering() ? u"search"_q : u"history"_q },
 			{ u"id"_q, _id },
 			{ u"before"_q, before },
-		}, [=, this](const Object &result) {
+		};
+		if (filtering()) {
+			command.insert(u"query"_q, _query);
+			command.insert(u"saved"_q, _savedOnly);
+		}
+		const auto latest = _spaces.value(_id).value(u"last"_q).toInt();
+		Request(this, command, [=, this](const Object &result) {
 			if (epoch != _epoch) return;
 			_loading = false;
-			if (failed(result)) return;
+			if (failed(result)) {
+				if (_posts.isEmpty() && filtering()) render(true);
+				return;
+			}
+			if (!before) _latest = latest;
 			const auto rows = result.value(u"posts"_q).toArray();
 			const auto more = result.value(u"more"_q).toBool();
 			const auto first = rows.isEmpty() ? 0 : rows.first().toObject().value(u"id"_q).toInt();
-			const auto gap = !before && !_posts.isEmpty() && first > _posts.lastKey();
+			const auto gap = !before && !_posts.isEmpty() && (filtering() || first > _posts.lastKey());
 			if (gap) _posts.clear();
 			const auto bottom = !before && (_posts.isEmpty() || atBottom() || _jump);
 			if (!before) _jump = false;
 			if (before || _posts.isEmpty() || first <= _posts.firstKey()) _more = more;
-			const auto old = _posts.size();
+			const auto old = _posts;
 			for (const auto &row : rows) {
 				const auto post = row.toObject();
 				_posts.insert(post.value(u"id"_q).toInt(), post);
 			}
-			if (_posts.isEmpty() || _posts.size() != old || bottom) render(bottom, before != 0);
+			if (gap || _posts.isEmpty() || _posts != old || bottom) render(bottom, before != 0);
 			if (_reload) {
 				_reload = false;
 				history();
@@ -535,6 +624,8 @@ private:
 		if (_posts.isEmpty()) {
 			const auto hint = !_id
 				? u"Choose a conversation, create one or join with a code."_q
+				: filtering()
+				? (_loading ? u"Searching…"_q : u"No matching messages."_q)
 				: (_spaces.value(_id).value(u"last"_q).toInt()
 					? u"Loading messages…"_q
 					: u"No messages yet."_q);
@@ -555,7 +646,21 @@ private:
 			const auto content = new QVBoxLayout(bubble);
 			content->setContentsMargins(13, 9, 13, 10);
 			const auto author = u"@%1   ·   %2"_q.arg(sender, date.toString(u"dd MMM  HH:mm"_q));
-			content->addWidget(Label(author, u"font-size: 12px; color: #286786; font-weight: 600;"_q));
+			const auto head = new QHBoxLayout();
+			head->addWidget(Label(author, u"font-size: 12px; color: #286786; font-weight: 600;"_q), 1);
+			const auto marked = post.value(u"saved"_q).toBool();
+			const auto postId = post.value(u"id"_q).toInt();
+			const auto star = Button(marked ? u"★"_q : u"☆"_q, [=, this] {
+				bookmark(postId, !marked);
+			});
+			const auto caption = marked ? u"Remove bookmark"_q : u"Save bookmark"_q;
+			star->setToolTip(caption);
+			star->setAccessibleName(caption);
+			star->setStyleSheet(marked
+				? u"font-size: 18px; padding: 1px 5px; color: #a96305;"_q
+				: u"font-size: 18px; padding: 1px 5px; color: #4e7687;"_q);
+			head->addWidget(star);
+			content->addLayout(head);
 			if (post.value(u"image"_q).toBool()) {
 				const auto mid = post.value(u"id"_q).toInt();
 				const auto epoch = _epoch;
@@ -804,6 +909,12 @@ private:
 	bool _refreshing = false, _again = false, _force = false, _offline = false;
 	bool _more = false, _loading = false, _reload = false, _jump = false;
 	bool _reading = false, _sending = false;
+	QString _query;
+	int _latest = 0;
+	bool _savedOnly = false, _switching = false;
+	QWidget *_filters = nullptr;
+	QLineEdit *_find = nullptr;
+	QPushButton *_saved = nullptr;
 	QListWidget *_list = nullptr;
 	QScrollArea *_scroll = nullptr;
 	QWidget *_composer = nullptr;

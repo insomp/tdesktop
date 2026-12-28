@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #ifdef TDESKTOP_LOCAL_LAB
 #include "core/local_login.h"
 #include "core/local_spaces.h"
+#include "core/local_voice.h"
 #endif
 
 #include "api/api_news_feed.h"
@@ -763,6 +764,12 @@ void MainMenu::setupMenu() {
 			tr::lng_menu_calls(),
 			{ &st::menuIconPhone }
 		)->setClickedCallback([=] {
+#ifdef TDESKTOP_LOCAL_LAB
+			if (!Core::LocalChatUsername().isEmpty()) {
+				Core::ShowLocalVoice();
+				return;
+			}
+#endif
 			::Calls::ShowCallsBox(controller);
 		});
 		addAction(

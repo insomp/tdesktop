@@ -4,6 +4,8 @@ This is an invitation-only test service for one-to-one text chat and [groups and
 
 ## Use the native sign-in screen
 
+The [Phase 5 Desktop guide](PHASE5.md) covers voice calls with the paired contact and private bookmarks and search in groups and channels. Use matching versions of the service, controller and Desktop client. The optional [operator guide](OPERATIONS.md) describes supervised startup and offline recovery.
+
 Open the configured Desktop Chat shortcut. Choose **Create an account** and enter your username, invitation code and a unique test passphrase twice. The first person sees a waiting screen until the second joins. Choose **Use a different account** to leave the waiting screen. Your registered account remains available for later sign-in.
 
 For an existing account, enter the username and passphrase and choose **Sign in**. The window title identifies your account. The conversation header identifies the other person. Select the pinned conversation, type plain text and press Enter. Ctrl+Q ends this session. To end every session of one account, open a fresh sign-in window and choose **Sign out all devices**.

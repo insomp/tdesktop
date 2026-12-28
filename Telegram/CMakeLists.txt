@@ -2997,6 +2997,9 @@ if (TDESKTOP_LOCAL_LAB)
         core/local_media.h
         core/local_spaces.cpp
         core/local_spaces.h
+        core/local_voice.cpp
+        core/local_voice.h
+        core/local_voice_audio.h
     )
 endif()
 

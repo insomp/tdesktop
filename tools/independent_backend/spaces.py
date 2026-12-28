@@ -22,6 +22,8 @@ FIELDS = {
     'invite': {'id'},
     'join': {'code'},
     'history': {'id', 'before'},
+    'search': {'id', 'before', 'query', 'saved'},
+    'bookmark': {'id', 'post', 'saved'},
     'members': {'id'},
     'remove': {'id', 'username'},
     'leave': {'id'},
@@ -168,6 +170,14 @@ def _parse(command):
         _check(type(args['username']) is str and NAME.fullmatch(args['username']))
     elif action == 'mute':
         _check(type(args['muted']) is bool)
+    elif action in ('search', 'bookmark'):
+        _check(type(args['saved']) is bool)
+        if action == 'search':
+            query = args['query']
+            _check(type(query) is str and len(query) <= 128 and '\x00' not in query)
+            query.encode('utf-8')
+            args['query'] = query.strip()
+            _check(args['query'] or args['saved'])
     elif action == 'post':
         text = args['text']
         _check(type(text) is str and len(text) <= 4096 and '\x00' not in text)
@@ -248,14 +258,44 @@ def _join(db, user, digest):
     return {'id': space}, members | {user}
 
 
-def _history(db, space, before):
-    rows = db.execute("""
-        SELECT id,sender,body,stamp,image IS NOT NULL FROM space_posts
-        WHERE space=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?
-    """, (space, before, before, PAGE_SIZE + 1)).fetchall()
-    posts = [dict(id=mid, sender=sender, text=text, date=stamp, image=bool(image))
-             for mid, sender, text, stamp, image in reversed(rows[:PAGE_SIZE])]
+def _history(db, user, command):
+    space, before = command['id'], command['before']
+    query = command.get('query', '').casefold()
+    saved = command.get('saved', False)
+    if query:
+        db.create_function('matches_text', 1, lambda value: query in value.casefold())
+    filters = ['p.space=?']
+    values = [user, space]
+    if before:
+        filters.append('p.id<?')
+        values.append(before)
+    if saved:
+        filters.append('b.post IS NOT NULL')
+    if query:
+        filters.append('matches_text(p.body)')
+    where = ' AND '.join(filters)
+    rows = db.execute(f"""
+        SELECT p.id,p.sender,p.body,p.stamp,p.image IS NOT NULL,b.post IS NOT NULL
+        FROM space_posts p LEFT JOIN space_bookmarks b
+        ON b.username=? AND b.space=p.space AND b.post=p.id
+        WHERE {where} ORDER BY p.id DESC LIMIT ?
+    """, (*values, PAGE_SIZE + 1)).fetchall()
+    posts = [dict(id=mid, sender=sender, text=text, date=stamp,
+                  image=bool(image), saved=bool(marked))
+             for mid, sender, text, stamp, image, marked in reversed(rows[:PAGE_SIZE])]
     return {'posts': posts, 'more': len(rows) > PAGE_SIZE}, set()
+
+
+def _bookmark(db, user, space, args):
+    mid = args['post']
+    _check(db.execute('SELECT 1 FROM space_posts WHERE space=? AND id=?',
+                      (space, mid)).fetchone(), 'not_found')
+    if args['saved']:
+        db.execute('INSERT OR IGNORE INTO space_bookmarks VALUES (?,?,?)', (space, user, mid))
+    else:
+        db.execute('DELETE FROM space_bookmarks WHERE space=? AND username=? AND post=?',
+                   (space, user, mid))
+    return {'ok': True, 'saved': args['saved']}, {user}
 
 
 def _post(db, user, space, args):
@@ -301,13 +341,19 @@ class Spaces:
                     sender TEXT NOT NULL REFERENCES users(username), nonce TEXT NOT NULL,
                     body TEXT NOT NULL, image BLOB, stamp INTEGER NOT NULL, UNIQUE(sender,nonce));
                 CREATE INDEX IF NOT EXISTS space_history ON space_posts(space,id);
+                CREATE TABLE IF NOT EXISTS space_bookmarks (
+                    space INTEGER NOT NULL, username TEXT NOT NULL,
+                    post INTEGER NOT NULL REFERENCES space_posts(id) ON DELETE CASCADE,
+                    PRIMARY KEY(space,username,post),
+                    FOREIGN KEY(space,username) REFERENCES space_members(space,username)
+                    ON DELETE CASCADE);
             """)
 
     def request(self, username, command):
         try:
             _check(type(username) is str and NAME.fullmatch(username), 'denied')
             action, args = _parse(command)
-            write = action not in ('list', 'history', 'members', 'image')
+            write = action not in ('list', 'history', 'members', 'image', 'search')
             with self.accounts._db(write=write) as db:
                 if not write:
                     db.execute('BEGIN')
@@ -349,8 +395,10 @@ class Spaces:
             _check(target in members, 'not_found')
             db.execute('DELETE FROM space_members WHERE space=? AND username=?', (space, target))
             return {'ok': True}, members
-        if action == 'history':
-            return _history(db, space, args['before'])
+        if action in ('history', 'search'):
+            return _history(db, user, args)
+        if action == 'bookmark':
+            return _bookmark(db, user, space, args)
         if action == 'post':
             _check(kind == 'group' or user == owner, 'read_only')
             return _post(db, user, space, args)

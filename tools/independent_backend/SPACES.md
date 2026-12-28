@@ -24,6 +24,8 @@ else's direct conversation.
 
 ## Messages and alerts
 
+The [Phase 5 preview](PHASE5.md) adds message and caption search, personal bookmarks and one-to-one voice calls between paired contacts.
+
 Press **Enter** to send and **Shift+Enter** for a line break. Choose **Photo**
 to preview a JPEG or PNG, then attach it with or without text. Readers use
 **View photo** and can save a copy. The shared copy is a resized JPEG.
@@ -54,7 +56,7 @@ messages, downloaded files or other copies. Rejoining requires an unused code.
   one JPEG up to 512 KiB and 2,048 pixels per side. Input photos are limited
   to 32 MiB, 32 megapixels and 16,384 pixels per side.
 - This preview supports photos in groups and channels. Direct chats remain
-  text-only. Video, arbitrary files, owner transfers, deletion and calls
+  text-only. Video, arbitrary files, owner transfers, deletion and group calls
   are outside this preview.
 - Use invented accounts, messages and images. The server operator can read
   the content. Transport encryption does not provide end-to-end encryption.

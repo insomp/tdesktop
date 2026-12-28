@@ -18,6 +18,7 @@ import time
 
 from accounts import Accounts, AccountError
 from bridge import MAX_LINE, dispatch
+from calls import Calls
 from service import Lab
 from spaces import Spaces
 from wire import READ, SEND, profiles, tag
@@ -28,10 +29,11 @@ SPACE_COMMAND_LIMIT = 1024 * 1024
 SPACE_REPLY_LIMIT = 2 * 1024 * 1024
 # The outer JSON string escapes quotes and backslashes in the command.
 SPACE_FRAME_LIMIT = 2 * SPACE_COMMAND_LIMIT + 512
-FEATURES = {'service': 'desktop-chat', 'spaces': 1}
+FEATURES = {'service': 'desktop-chat', 'spaces': 1, 'voice': 1}
 FIELDS = {
     'status': set(),
     'features': set(),
+    'health': set(),
     'register': {'username', 'password', 'invite'},
     'login': {'username', 'password'},
     'me': {'token'},
@@ -83,6 +85,7 @@ class Hub:
             raise ValueError('Missing account database. Restore the complete service state.')
         self.accounts = Accounts(root / 'accounts.sqlite3')
         self.spaces = Spaces(self.accounts)
+        self.calls = Calls(self.accounts, self._activity)
         self.rooms = root / 'rooms'
         private_directory(self.rooms)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -93,6 +96,9 @@ class Hub:
         self._clients = set()
         self._watchers = {}
         self._space_watchers = {}
+        self.last_activity = time.monotonic()
+
+    def _activity(self):
         self.last_activity = time.monotonic()
 
     async def start(self, port=PORT):
@@ -160,19 +166,28 @@ class Hub:
         if op not in FIELDS or set(data) != FIELDS[op]:
             raise ValueError()
         if op in ('status', 'features'):
-            self.last_activity = time.monotonic()
+            self._activity()
             return FEATURES.copy() if op == 'features' else {'service': 'desktop-chat'}
+        if op == 'health':
+            try:
+                with self.accounts._db() as db:
+                    db.execute('SELECT 1 FROM users, space_bookmarks LIMIT 0')
+            except AccountError:
+                return {'ready': False}
+            return {'ready': True, **FEATURES}
         if op in ('register', 'login'):
             return await self.authenticate(op, data)
         token = data['token']
+        user = self.accounts.resolve(token)
         if op in ('logout', 'logout_all'):
             if op == 'logout_all':
                 self.accounts.revoke_all(token)
+                self.calls.revoke(user.username)
             else:
                 self.accounts.revoke(token)
+                self.calls.revoke(user.username, token)
             return {'ok': True}
-        user = self.accounts.resolve(token)
-        self.last_activity = time.monotonic()
+        self._activity()
         if op == 'me':
             return {'actor': user.actor, 'username': user.username, 'other': user.other}
         if not user.other:
@@ -219,11 +234,16 @@ class Hub:
             if len(self._clients) >= 64:
                 return
             self._clients.add(writer)
+            first = True
             while line := await asyncio.wait_for(reader.readline(), timeout=90):
                 if not line.endswith(b'\n'):
                     break
                 try:
                     data = json.loads(line.decode('utf-8'), object_pairs_hook=unique_fields)
+                    if isinstance(data, dict) and data.get('op') == 'voice':
+                        with suppress(OSError, asyncio.TimeoutError):
+                            await self.calls.serve(reader, writer, data, first=first, size=len(line))
+                        return
                     if len(line) > MAX_LINE + 512 and (
                             not isinstance(data, dict) or data.get('op') != 'spaces'):
                         raise ValueError()
@@ -240,6 +260,7 @@ class Hub:
                 finally:
                     # Do not retain credentials or uploads while a connection is idle.
                     line = data = None
+                    first = False
                 if answer is None or writer.is_closing() or reader.at_eof():
                     break
                 writer.write(json.dumps(answer, ensure_ascii=False, separators=(',', ':')).encode()
@@ -257,6 +278,7 @@ class Hub:
                 await asyncio.wait_for(closed, timeout=2)
 
     def disconnect(self):
+        self.calls.shutdown()
         for watchers in (self._watchers, self._space_watchers):
             for group in watchers.values():
                 for event in group:
@@ -293,6 +315,23 @@ def closing_fd(root):
         os.close(fd)
 
 
+@contextmanager
+def state_lock(root, *, snapshot=False):
+    fd = os.open(root / 'accounts.sqlite3', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise ValueError('Expected a private account database.')
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if snapshot else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Maintenance lock unavailable. Stop the service before backup.') from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def ensure_running(root, port, idle):
     if not 1 <= port <= 65535 or idle < 60:
         raise ValueError('Use a fixed port and an idle timeout of at least 60 seconds.')
@@ -314,7 +353,7 @@ def ensure_running(root, port, idle):
                         with secured.makefile('rb') as reply:
                             if json.loads(reply.readline(128)) != FEATURES:
                                 raise RuntimeError(
-                                    'The running service does not support spaces. '
+                                    'The running service is incompatible with spaces or voice calls. '
                                     'Close older clients and let the old service stop before retrying.')
                             return True
             except ConnectionRefusedError:
@@ -357,10 +396,15 @@ def main():
         elif args.action == 'invite':
             if not (root / 'accounts.sqlite3').is_file():
                 parser.error('initialize the server first')
-            for invite in Accounts(root / 'accounts.sqlite3').new_pair():
-                print(invite)
+            with state_lock(root):
+                for invite in Accounts(root / 'accounts.sqlite3').new_pair():
+                    print(invite)
         else:
-            asyncio.run(serve(Hub(root), args.port, args.idle or 0))
+            with state_lock(root):
+                hub = Hub(root)
+                with closing_fd(hub.rooms) as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    asyncio.run(serve(hub, args.port, args.idle or 0))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, sqlite3.Error) as error:
         parser.exit(1, f'Could not run the service. {error}\n')
 

@@ -85,6 +85,23 @@ service, an invented group, an invented channel and a synthetic photo.
 | E2E-10 | Switch between two drafts, remove a member, leave from another account and revoke all sessions for the owner. | Draft text and photos stay in their own conversations. Removed conversations disappear. Revoked sessions close. |
 | WIN-02 | Open the Windows invitation helper, cancel, reopen and confirm. Copy each account code in turn. | Cancel issues no invitations. Confirmation issues two distinct codes. Only the latest copy button indicates success, and each code pastes into its corresponding registration form. |
 
+## Deferred Phase 5 cases
+
+Use disposable pairs, authorized microphones, two headsets and non-sensitive
+speech. Keep any recording features off. These cases require a separate
+verification session. They are outside the existing automated Desktop scenario.
+
+| ID | Action | Expected result |
+| --- | --- | --- |
+| REG-17 | Try a voice stream before login, with a revoked session and from an unrelated pair. Send old call IDs and bad or oversized frames. | Access stays within the authenticated pair. Stale frames do not reach another call. Bad frames terminate the offending stream without affecting other pairs. |
+| REG-18 | Dial simultaneously. Answer on one of two receiving devices while the other tries to answer. Disconnect and sign out all devices mid-call. | Only one paired call connects. Only its endpoints receive audio. Other windows stop ringing. Audio stops on disconnect or revocation. |
+| REG-19 | Save a post on one account, search a different room with the same words and replay a bookmark request after leaving. | Results and bookmarks remain scoped to membership and user. A removed member cannot read or bookmark posts. Rejoining does not recover old bookmarks. |
+| E2E-11 | Call the paired user from the Calls menu. Answer on the other desktop, exchange speech, mute, unmute and hang up. | No microphone access before connection. Both sides hear each other. Mute closes input and keeps playback. End call releases devices on both desks. |
+| E2E-12 | Try offline, declined, unanswered and cancelled calls. Remove microphone access, then retry after restoring it. | Each state is visible. A device error ends the call. The next explicit call can connect. Direct chat remains usable. |
+| E2E-13 | Search across 33 or more posts, including a photo caption and mixed-case Unicode. Star and unstar results. Reopen the conversation after signing in again. | Pagination, Saved and All work. Filtering preserves drafts and unread state. Only the owner's account sees its saved posts. |
+| OPS-01 | Start a disposable supervised instance. Check readiness with the correct certificate and an unrelated certificate. Exercise the restart policy in isolation. | Correct identity and schema pass. The unrelated certificate fails. The unit remains loopback-only and respects restart limits. |
+| OPS-02 | Attempt a backup during service activity. Then stop, back up and restore to an unused directory. Try a damaged snapshot and an existing destination separately. | Live backup is refused. Recovery preserves accounts, histories and bookmarks, rotates TLS identity and invalidates old codes and sessions. Invalid recovery cannot overwrite the original. |
+
 ## Test data and deployment limits
 
 - Use one private service directory per test deployment. Protect the operator account. Only the two members can access their pair through the service. The operator and anyone with filesystem access to the state can read all plaintext. Usernames are also visible to fellow members of a group or channel.

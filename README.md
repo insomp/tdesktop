@@ -6,6 +6,8 @@ inside the dedicated `TDESKTOP_LOCAL_LAB` build. The service authenticates
 users, checks pair membership and keeps a separate history per pair.
 The [Desktop groups and channels preview](tools/independent_backend/SPACES.md)
 adds separate invitations, photo sharing, unread counts and in-app alerts.
+The [Phase 5 preview](tools/independent_backend/PHASE5.md) adds paired voice
+calls, message search, private bookmarks and [operator tools](tools/independent_backend/OPERATIONS.md).
 Ordinary builds still use Telegram. Use test data only. The server sees plaintext.
 
 The earlier [offline fixture](tools/independent_backend/README.md) remains available

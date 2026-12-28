@@ -27,6 +27,7 @@ SUPPORTED = frozenset(w.tag(method).hex().encode() for method in (
 RPC_TIMEOUT = 2.1  # Leave time for the Unix bridge's 2.5 s deadline.
 SPACE_COMMAND_LIMIT = 1024 * 1024
 SPACE_REPLY_LIMIT = 2 * 1024 * 1024
+VOICE_LIMIT = 4096  # Includes the trailing newline.
 
 
 class Rejected(Exception):
@@ -91,8 +92,8 @@ class Connection:
                 process.kill()
                 await process.wait()
 
-    async def _open(self):
-        options = dict(ssl=self.context, server_hostname='localhost', limit=4 * 1024 * 1024 + 256)
+    async def _open(self, *, limit=4 * 1024 * 1024 + 256):
+        options = dict(ssl=self.context, server_hostname='localhost', limit=limit)
         if not self.ssh:
             return await asyncio.open_connection('127.0.0.1', self.port, **options)
         self._process = await asyncio.create_subprocess_exec(
@@ -189,6 +190,21 @@ class Connection:
         channel._token = self._token
         channel.revoked = self.revoked
         return channel
+
+    async def open_voice(self):
+        """Authenticate a fresh session channel before passing through voice frames."""
+        if not self._token or self.revoked.is_set():
+            raise Rejected('Sign in first.')
+        if self._writer is not None:
+            raise ValueError('Voice requires a separate connection.')
+        self._reader, self._writer = await asyncio.wait_for(self._open(limit=VOICE_LIMIT), 15)
+        if self.revoked.is_set():
+            raise Rejected('Session ended.')
+        self._writer.transport.set_write_buffer_limits(high=4 * VOICE_LIMIT, low=VOICE_LIMIT)
+        self._writer.write(json.dumps({'op': 'voice', 'token': self._token},
+                                      separators=(',', ':')).encode() + b'\n')
+        await asyncio.wait_for(self._writer.drain(), 2)
+        return self._reader, self._writer
 
     async def notifications(self, op='watch'):
         if op not in ('watch', 'space_watch'):
