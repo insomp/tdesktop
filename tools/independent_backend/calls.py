@@ -1,6 +1,5 @@
-"""In-memory voice signalling and Opus relay for an authenticated pair."""
+"""In-memory call signalling and opaque media relay for pairs and private groups."""
 import asyncio
-from base64 import b64decode, b64encode
 from collections import deque
 import json
 import re
@@ -10,16 +9,19 @@ from time import monotonic
 from accounts import AccountError
 
 
-FRAME_LIMIT = 4096
+FRAME_LIMIT = 131072
+MEDIA_LIMITS = {'audio': 8192, 'video': 122880}
+VIDEO_INTERVAL = 1 / 12
 RING_TIMEOUT = 30
 IDLE_TIMEOUT = 45
 CHECK_INTERVAL = 5
 FIELDS = {
-    'dial': set(),
+    'dial': {'space', 'video'},
     'accept': {'id'},
     'decline': {'id'},
     'end': {'id'},
     'audio': {'id', 'data'},
+    'video': {'id', 'data'},
     'ping': set(),
 }
 
@@ -37,63 +39,24 @@ def _unique(items):
 
 def _parse(line):
     fields = json.loads(line.decode('utf-8'), object_pairs_hook=_unique)
-    if not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values()):
+    if not isinstance(fields, dict):
         raise ValueError()
     action = fields.pop('action', None)
-    if action not in FIELDS or fields.keys() != FIELDS[action]:
+    if type(action) is not str or action not in FIELDS or fields.keys() != FIELDS[action]:
         raise ValueError()
-    if 'id' in fields and not re.fullmatch('[0-9a-f]{32}', fields['id']):
+    if action == 'dial' and (type(fields['video']) is not bool
+                             or type(fields['space']) is not int
+                             or not 0 <= fields['space'] < 1 << 63):
         raise ValueError()
+    if 'id' in fields and (type(fields['id']) is not str
+                           or not re.fullmatch('[0-9a-f]{32}', fields['id'])):
+        raise ValueError()
+    if action in MEDIA_LIMITS:
+        data = fields['data']
+        if (type(data) is not str or not 4 <= len(data) <= MEDIA_LIMITS[action]
+                or len(data) % 4 or not re.fullmatch('[A-Za-z0-9+/]+={0,2}', data)):
+            raise ValueError()
     return action, fields
-
-
-def _opus(data):
-    if not 4 <= len(data) <= 1700:
-        raise ValueError()
-    packet = b64decode(data, validate=True)
-    if not 1 <= len(packet) <= 1275 or b64encode(packet).decode('ascii') != data:
-        raise ValueError()
-    toc = packet[0]
-    config, code = toc >> 3, toc & 3
-    if toc & 4 or (code in (2, 3) and len(packet) < 2):
-        raise ValueError()
-    if config < 12:
-        ticks = (4, 8, 16, 24)[config & 3]
-    elif config < 16:
-        ticks = (4, 8)[config & 1]
-    else:
-        ticks = 1 << (config & 3)
-    frames = (1, 2, 2)[code] if code < 3 else packet[1] & 63
-    if frames * ticks != 8:
-        raise ValueError()
-    pos, end = 1, len(packet)
-    variable = code == 2
-    if code == 3:
-        pos = 2
-        variable = packet[1] & 128
-        if packet[1] & 64:
-            while True:
-                if pos >= end:
-                    raise ValueError()
-                padding = packet[pos]
-                pos += 1
-                end -= 254 if padding == 255 else padding
-                if padding != 255:
-                    break
-    if variable:
-        for _ in range(frames - 1):
-            if pos >= end:
-                raise ValueError()
-            size = packet[pos]
-            pos += 1
-            if size >= 252:
-                if pos >= end:
-                    raise ValueError()
-                size += 4 * packet[pos]
-                pos += 1
-            end -= size
-    if end < pos or (not variable and (end - pos) % frames):
-        raise ValueError()
 
 
 async def _write(writer, data):
@@ -104,21 +67,35 @@ async def _write(writer, data):
 class _Device:
     def __init__(self, user, token):
         self.user = user
+        self.name = user.username
         self.token = token
         self.last_seen = monotonic()
         self.control = deque()
-        self.audio = deque(maxlen=8)
+        self.audio = deque(maxlen=40)
+        self.video = {}
+        self.camera = None
+        self.timer = None
+        self.next_frame = 0
         self.pending = asyncio.Event()
         self.stopped = False
         self.packet_times = deque()
+        self.video_times = deque()
         self.control_times = deque()
+
+    def clear_media(self):
+        self.audio.clear()
+        self.video.clear()
+        self.camera = None
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
 
     def stop(self, reason=None):
         if self.stopped:
             return
         self.stopped = True
         self.control.clear()
-        self.audio.clear()
+        self.clear_media()
         if reason:
             self.control.append(_encode('error', reason=reason))
         self.pending.set()
@@ -126,20 +103,31 @@ class _Device:
     def emit(self, event, **fields):
         if self.stopped:
             return
-        if event == 'audio':
-            self.audio.append((monotonic(), _encode(event, **fields)))
-        elif len(self.control) >= 24:
+        if len(self.control) >= 24:
             self.stop('limit')
             return
-        else:
-            if event == 'ended':
-                self.audio.clear()
-            self.control.append(_encode(event, **fields))
+        if event in ('ended', 'roster', 'connected'):
+            self.clear_media()
+        self.control.append(_encode(event, **fields))
         self.pending.set()
 
-    def allowed(self, audio):
+    def media(self, kind, sender, packet):
+        if self.stopped:
+            return
+        if kind == 'audio':
+            self.audio.append((monotonic(), packet))
+        else:
+            self.video[sender] = packet
+        self.pending.set()
+
+    def allowed(self, action):
         now = monotonic()
-        times, limit = (self.packet_times, 75) if audio else (self.control_times, 20)
+        if action == 'audio':
+            times, limit = self.packet_times, 75
+        elif action == 'video':
+            times, limit = self.video_times, 24
+        else:
+            times, limit = self.control_times, 20
         while times and times[0] <= now - 1:
             times.popleft()
         if len(times) >= limit:
@@ -159,6 +147,8 @@ class _Device:
                 if monotonic() - stamp < 0.2:
                     await _write(writer, data)
                 del data
+            elif self.video:
+                await _write(writer, self.video.pop(next(iter(self.video))))
             elif self.stopped:
                 return
             else:
@@ -166,21 +156,57 @@ class _Device:
 
 
 class _Call:
-    def __init__(self, caller, ringing, expire):
+    def __init__(self, caller, ringing, space, title, video, expire):
         self.id = secrets.token_hex(16)
-        self.caller = caller
+        self.space = space
+        self.title = title
+        self.video = video
+        self.caller = caller.name
+        self.joined = {caller.name: caller}
         self.ringing = ringing
-        self.callee = None
-        self.timer = asyncio.get_running_loop().call_later(RING_TIMEOUT, expire, self, 'timeout')
+        self.deadline = monotonic() + RING_TIMEOUT
+        self.timer = asyncio.get_running_loop().call_later(RING_TIMEOUT, expire, self)
+
+    def signal(self, device, event):
+        names = self.joined.keys()
+        if event in ('ringing', 'incoming'):
+            names = names | self.ringing.keys()
+        device.emit(event, id=self.id, space=self.space, video=self.video,
+                    title=self.title, caller=self.caller, members=sorted(names))
 
     def answer(self, device):
-        self.timer.cancel()
-        self.callee = device
-        self.caller.emit('connected', id=self.id)
-        device.emit('connected', id=self.id)
-        for other in self.ringing - {device}:
+        first = len(self.joined) == 1
+        for other in self.ringing.pop(device.name) - {device}:
             other.emit('ended', id=self.id, reason='answered_elsewhere')
-        self.ringing.clear()
+        self.joined[device.name] = device
+        if not self.ringing:
+            self.timer.cancel()
+        for peer in self.joined.values():
+            self.signal(peer, 'connected' if first or peer is device else 'roster')
+
+    def broadcast(self, sender, kind, data):
+        if sender.stopped or self.joined.get(sender.name) is not sender or len(self.joined) < 2:
+            return
+        packet = _encode(kind, id=self.id, sender=sender.name, data=data)
+        for peer in self.joined.values():
+            if peer is not sender:
+                peer.media(kind, sender.name, packet)
+
+    def flush_camera(self, device):
+        device.timer = None
+        data, device.camera = device.camera, None
+        if data is not None:
+            device.next_frame = monotonic() + VIDEO_INTERVAL
+            self.broadcast(device, 'video', data)
+
+    def camera_frame(self, device, data):
+        device.camera = data
+        if device.timer is None:
+            delay = device.next_frame - monotonic()
+            if delay <= 0:
+                self.flush_camera(device)
+            else:
+                device.timer = asyncio.get_running_loop().call_later(delay, self.flush_camera, device)
 
 
 class Calls:
@@ -189,17 +215,75 @@ class Calls:
         self.activity = activity
         self.devices = {}
         self.active = {}
+        self.groups = {}
         self.attempts = deque()
 
-    def _end(self, call, reason):
-        pair = call.caller.user.pair
-        if self.active.get(pair) is not call:
+    def _release(self, call, name, reason):
+        if self.active.get(name) is not call:
             return
-        del self.active[pair]
+        del self.active[name]
+        device = call.joined.pop(name, None)
+        if device:
+            device.emit('ended', id=call.id, reason=reason)
+        for other in call.ringing.pop(name, ()):
+            other.emit('ended', id=call.id, reason=reason)
+
+    def _end(self, call, reason):
         call.timer.cancel()
-        for device in (call.caller, call.callee, *call.ringing):
-            if device:
-                device.emit('ended', id=call.id, reason=reason)
+        if self.groups.get(call.space) is call:
+            del self.groups[call.space]
+        for name in call.joined.keys() | call.ringing.keys():
+            self._release(call, name, reason)
+
+    def _drop(self, call, names, reason):
+        changed = not names.isdisjoint(call.joined)
+        for name in names:
+            self._release(call, name, reason)
+        if call.caller not in call.joined:
+            for invitee in tuple(call.ringing):
+                self._release(call, invitee, 'cancelled')
+        if not call.ringing:
+            call.timer.cancel()
+        if len(call.joined) < 2 and (changed or not call.ringing):
+            self._end(call, reason)
+        elif changed:
+            for peer in call.joined.values():
+                call.signal(peer, 'roster')
+
+    def _expire(self, call):
+        self._drop(call, set(call.ringing), 'timeout')
+
+    def _group(self, space, member=None):
+        try:
+            with self.accounts._db() as db:
+                db.execute('PRAGMA busy_timeout=100')
+                rows = db.execute("""
+                    SELECT s.title,s.kind,m.username
+                    FROM spaces s JOIN space_members m ON m.space=s.id
+                    WHERE s.id=? AND (? IS NULL OR EXISTS (
+                        SELECT 1 FROM space_members WHERE space=s.id AND username=?))
+                    LIMIT 7
+                """, (space, member, member)).fetchall()
+        except (AccountError, OSError):
+            return '', set(), 'unavailable'
+        if not rows or rows[0][1] != 'group':
+            return '', set(), 'not_group'
+        if not 2 <= len(rows) <= 6:
+            return '', set(), 'group_size'
+        return rows[0][0][:80], {row[2] for row in rows}, None
+
+    def membership_changed(self, space):
+        call = self.groups.get(space)
+        if call is None:
+            return
+        title, members, error = self._group(space)
+        if error:
+            self._end(call, 'disconnected' if error == 'unavailable' else 'removed')
+            return
+        call.title = title
+        removed = (call.joined.keys() | call.ringing.keys()) - members
+        if removed:
+            self._drop(call, removed, 'removed')
 
     def _remove(self, device):
         device.stop()
@@ -209,15 +293,15 @@ class Calls:
         group.remove(device)
         if not group:
             del self.devices[device.user.username]
-        call = self.active.get(device.user.pair)
+        call = self.active.get(device.name)
         if call is None:
             return
-        if device in (call.caller, call.callee):
-            self._end(call, 'disconnected')
-        elif device in call.ringing:
-            call.ringing.remove(device)
-            if not call.ringing:
-                self._end(call, 'disconnected')
+        if call.joined.get(device.name) is device:
+            self._drop(call, {device.name}, 'disconnected')
+        elif device in call.ringing.get(device.name, ()):
+            call.ringing[device.name].remove(device)
+            if not call.ringing[device.name]:
+                self._drop(call, {device.name}, 'disconnected')
 
     def revoke(self, username, token=None):
         for device in tuple(self.devices.get(username, ())):
@@ -230,7 +314,17 @@ class Calls:
             for device in tuple(group):
                 self._remove(device)
 
-    def _dial(self, caller):
+    def _valid(self, device):
+        try:
+            if self.accounts.resolve(device.token) == device.user:
+                return True
+        except AccountError:
+            pass
+        device.stop('denied')
+        self._remove(device)
+        return False
+
+    def _dial(self, caller, space, video):
         user = caller.user
         now = monotonic()
         while self.attempts and self.attempts[0][0] <= now - 60:
@@ -240,55 +334,86 @@ class Calls:
             caller.emit('error', reason='limit')
             return
         self.attempts.append((now, user.username))
-        if user.pair in self.active:
+        if caller.name in self.active:
             caller.emit('error', reason='busy')
             return
-        peers = {d for d in self.devices.get(user.other, ())
-                 if d.user.pair == user.pair and not d.stopped}
-        if not peers:
-            caller.emit('error', reason='offline')
+        if not self._valid(caller):
             return
-        call = _Call(caller, peers, self._end)
-        self.active[user.pair] = call
-        caller.emit('ringing', id=call.id)
-        for peer in peers:
-            peer.emit('incoming', id=call.id)
+        if space:
+            title, members, error = self._group(space, caller.name)
+            if error:
+                caller.emit('error', reason=error)
+                return
+            if space in self.groups:
+                caller.emit('error', reason='busy')
+                return
+        else:
+            title, members = '', {caller.name, user.other}
+        targets = members - {caller.name}
+        peers = {}
+        for name in targets - self.active.keys():
+            devices = {d for d in self.devices.get(name, ())
+                       if not d.stopped and (space or d.user.pair == user.pair)}
+            if devices:
+                peers[name] = devices
+        if not peers:
+            caller.emit('error', reason='busy' if targets & self.active.keys() else 'offline')
+            return
+        call = _Call(caller, peers, space, title, video, self._expire)
+        if space:
+            self.groups[space] = call
+        self.active[caller.name] = call
+        call.signal(caller, 'ringing')
+        for name, devices in peers.items():
+            self.active[name] = call
+            for peer in devices:
+                call.signal(peer, 'incoming')
 
     def _handle(self, device, action, fields):
         if action == 'ping':
             device.emit('pong')
             return
         if action == 'dial':
-            self._dial(device)
+            self._dial(device, fields['space'], fields['video'])
             return
-        call = self.active.get(device.user.pair)
+        call = self.active.get(device.name)
         if call is None or call.id != fields['id']:
             return
-        if action == 'audio':
-            if call.callee and device in (call.caller, call.callee):
-                _opus(fields['data'])
-                peer = call.callee if device is call.caller else call.caller
-                peer.emit('audio', id=call.id, data=fields['data'])
-        elif device in call.ringing and action == 'accept':
-            call.answer(device)
-        elif device in call.ringing and action == 'decline':
-            self._end(call, 'declined')
-        elif action == 'end' and device in (call.caller, call.callee):
-            self._end(call, 'ended' if call.callee else 'cancelled')
+        if device in call.ringing.get(device.name, ()):
+            if action == 'accept' and self._valid(device):
+                if call.space:
+                    self.membership_changed(call.space)
+                if monotonic() >= call.deadline:
+                    self._expire(call)
+                elif device in call.ringing.get(device.name, ()):
+                    call.answer(device)
+            elif action == 'decline':
+                self._drop(call, {device.name}, 'declined')
+        elif call.joined.get(device.name) is device:
+            if action == 'end':
+                reason = 'ended' if len(call.joined) >= 2 else 'cancelled'
+                self._drop(call, {device.name}, reason)
+            elif len(call.joined) >= 2:
+                if action == 'audio':
+                    call.broadcast(device, action, fields['data'])
+                elif action == 'video':
+                    call.camera_frame(device, fields['data'])
 
     async def _receive(self, device, reader):
         buffer = bytearray()
         try:
             while not device.stopped:
+                offset = len(buffer)
                 chunk = await reader.read(FRAME_LIMIT - len(buffer))
                 if not chunk:
                     return
                 buffer.extend(chunk)
                 del chunk
-                while not device.stopped and (end := buffer.find(b'\n')) >= 0:
+                while not device.stopped and (end := buffer.find(b'\n', offset)) >= 0:
                     action, fields = _parse(buffer[:end])
                     del buffer[:end + 1]
-                    if not device.allowed(action == 'audio'):
+                    offset = 0
+                    if not device.allowed(action):
                         device.stop('limit')
                         return
                     self._handle(device, action, fields)
@@ -316,13 +441,17 @@ class Calls:
             except (asyncio.TimeoutError, OSError):
                 device.stop('unavailable')
                 return
+            call = self.active.get(device.name)
+            if call and call.space and device is next(iter(call.joined.values()), None):
+                self.membership_changed(call.space)
             self.activity()
 
     async def serve(self, reader, writer, hello, *, first, size):
         if size > FRAME_LIMIT:
             await _write(writer, _encode('error', reason='limit'))
             return
-        if not first or set(hello) != {'op', 'token'} or not isinstance(hello['token'], str):
+        if (not first or set(hello) != {'op', 'token', 'e2ee'} or hello['op'] != 'voice'
+                or hello['e2ee'] != '1' or not isinstance(hello['token'], str)):
             await _write(writer, _encode('error', reason='invalid'))
             return
         token = hello['token']
@@ -342,10 +471,15 @@ class Calls:
         device = _Device(user, token)
         group.add(device)
         device.emit('ready', peer=user.other)
-        call = self.active.get(user.pair)
-        if call and not call.callee and user.username == call.caller.user.other:
-            call.ringing.add(device)
-            device.emit('incoming', id=call.id)
+        call = self.active.get(device.name)
+        if call and device.name in call.ringing:
+            if call.space:
+                self.membership_changed(call.space)
+            if monotonic() >= call.deadline:
+                self._expire(call)
+            elif device.name in call.ringing:
+                call.ringing[device.name].add(device)
+                call.signal(device, 'incoming')
         sender = asyncio.create_task(device.send(writer))
         receiver = asyncio.create_task(self._receive(device, reader))
         checker = asyncio.create_task(self._check(device))

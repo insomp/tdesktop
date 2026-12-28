@@ -3000,6 +3000,7 @@ if (TDESKTOP_LOCAL_LAB)
         core/local_voice.cpp
         core/local_voice.h
         core/local_voice_audio.h
+        core/local_camera.h
     )
 endif()
 

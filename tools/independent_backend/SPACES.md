@@ -15,7 +15,7 @@ The old offline fixture has no account identity and cannot access this feature.
    Issue a different code for each person.
 4. In the other account, choose **Join with code** and paste that code.
    The codes that create accounts are separate and cannot join a conversation.
-   Members can see the full conversation history, including earlier photos.
+   Members can decrypt messages and photos sent to them after joining.
 
 In groups every member can send. In channels the owner publishes and
 subscribers read. To include a third person, register a second pair on the
@@ -24,7 +24,7 @@ else's direct conversation.
 
 ## Messages and alerts
 
-The [Phase 5 preview](PHASE5.md) adds message and caption search, personal bookmarks and one-to-one voice calls between paired contacts.
+Choose **Call** for voice or video in private groups with two to six members. Choose **Manage** and **Encryption keys** to compare fingerprints. The [encrypted Desktop guide](ENCRYPTED.md) describes these features and local search.
 
 Press **Enter** to send and **Shift+Enter** for a line break. Choose **Photo**
 to preview a JPEG or PNG, then attach it with or without text. Readers use
@@ -50,14 +50,14 @@ messages, downloaded files or other copies. Rejoining requires an unused code.
   operation. Room codes are stored as digests. Group messages, photos, read
   position and mute settings reside in the service's account database.
   Direct messages remain in the individual pair databases.
-- A conversation allows 256 members and 64 MiB of accumulated UTF-8 message
-  text and JPEG bytes. Each account can belong to 100 conversations.
+- A conversation allows 256 members and 64 MiB of encrypted
+  message and photo data including envelope overhead. Each account can belong to 100 conversations.
   Names allow 80 printable characters. Each post allows 4,096 characters and
   one JPEG up to 512 KiB and 2,048 pixels per side. Input photos are limited
   to 32 MiB, 32 megapixels and 16,384 pixels per side.
 - This preview supports photos in groups and channels. Direct chats remain
-  text-only. Video, arbitrary files, owner transfers, deletion and group calls
+  text-only for messaging. Arbitrary files, ownership transfers and deletion
   are outside this preview.
-- Use invented accounts, messages and images. The server operator can read
-  the content. Transport encryption does not provide end-to-end encryption.
+- Use invented accounts, messages and images. The server can see
+  membership, titles, timestamps, read state and other metadata.
   Keep this service private. Do not publish its state or private launchers.

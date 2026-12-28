@@ -29,12 +29,12 @@ SPACE_COMMAND_LIMIT = 1024 * 1024
 SPACE_REPLY_LIMIT = 2 * 1024 * 1024
 # The outer JSON string escapes quotes and backslashes in the command.
 SPACE_FRAME_LIMIT = 2 * SPACE_COMMAND_LIMIT + 512
-FEATURES = {'service': 'desktop-chat', 'spaces': 1, 'voice': 1}
+FEATURES = {'service': 'desktop-chat', 'spaces': 2, 'voice': 2, 'e2ee': 1}
 FIELDS = {
     'status': set(),
     'features': set(),
     'health': set(),
-    'register': {'username', 'password', 'invite'},
+    'register': {'username', 'password', 'invite', 'public'},
     'login': {'username', 'password'},
     'me': {'token'},
     'logout': {'token'},
@@ -116,7 +116,7 @@ class Hub:
         action = self.accounts.login if op == 'login' else self.accounts.register
         async with self._authentication:
             token = await asyncio.to_thread(action, **fields)
-        return {'token': token}
+        return {'token': token, 'public': self.accounts.identity(fields['username'])}
 
     async def watch(self, token, key, *, spaces=False):
         watchers = self._space_watchers if spaces else self._watchers
@@ -144,6 +144,8 @@ class Hub:
             return {'result': {'error': 'invalid'}}
         try:
             result, recipients = await asyncio.to_thread(self.spaces.request, username, payload)
+            if 'error' not in result and payload.get('action') in ('join', 'leave', 'remove'):
+                self.calls.membership_changed(result.get('id') or payload.get('id'))
             for recipient in recipients:
                 for event in self._space_watchers.get(recipient, ()):
                     event.set()
@@ -189,7 +191,8 @@ class Hub:
             return {'ok': True}
         self._activity()
         if op == 'me':
-            return {'actor': user.actor, 'username': user.username, 'other': user.other}
+            return {'actor': user.actor, 'username': user.username, 'other': user.other,
+                    'peer_key': self.accounts.identity(user.other) if user.other else None}
         if not user.other:
             return {'error': 'waiting'}
         if op == 'watch':
@@ -205,7 +208,7 @@ class Hub:
             while room:
                 room.popitem()[1].close()
             path = self.rooms / f'{user.pair}.sqlite3'
-            room[user.pair] = Lab(path, pinned=True, sends_per_minute=60)
+            room[user.pair] = Lab(path, pinned=True, sends_per_minute=60, encrypted=True)
         with profiles(user.actor, user.username, user.other):
             reply = dispatch(room[user.pair], str(user.actor).encode() + b' ' + body + b'\n',
                              selected=user.actor)

@@ -4,7 +4,7 @@ This is an invitation-only test service for one-to-one text chat and [groups and
 
 ## Use the native sign-in screen
 
-The [Phase 5 Desktop guide](PHASE5.md) covers voice calls with the paired contact and private bookmarks and search in groups and channels. Use matching versions of the service, controller and Desktop client. The optional [operator guide](OPERATIONS.md) describes supervised startup and offline recovery.
+Read the [encryption and calls guide](ENCRYPTED.md) before registering. Install the client dependencies in a private Python environment with `python3 -m pip install -r tools/independent_backend/requirements-client.txt` when building from source. The configured Windows package includes these libraries. Use matching versions of the service, controller and Desktop client. The optional [operator guide](OPERATIONS.md) describes supervised startup and offline recovery.
 
 Open the configured Desktop Chat shortcut. Choose **Create an account** and enter your username, invitation code and a unique test passphrase twice. The first person sees a waiting screen until the second joins. Choose **Use a different account** to leave the waiting screen. Your registered account remains available for later sign-in.
 
@@ -20,7 +20,7 @@ On a Linux test desktop with the local-only binary, this command starts a tempor
 python3 -B tools/independent_backend/paired_demo.py --desktop out/Debug/Telegram
 ```
 
-Select the pinned contact in each window. Type a plain-text message, press Enter and reply in the other window. Use Ctrl+Q in both windows to quit. This demo removes its temporary state when it exits normally.
+Select the pinned contact in each window. Type a plain-text message, press Enter and reply in the other window. Use Ctrl+Q in both windows to quit. This demo removes its temporary service state on normal exit. Isolate the client data directory as well when using disposable identities.
 
 ## Set up persistent accounts
 
@@ -51,7 +51,7 @@ python3 -B tools/independent_backend/desktop.py \
   --desktop out/Debug/Telegram --cert /path/to/server.pem
 ```
 
-For a server on another machine, append `--ssh test-host` to each client command. Use an existing, verified OpenSSH alias with noninteractive authentication and permission to forward to the service. This uses [OpenSSH standard input and output forwarding](https://man.openbsd.org/ssh.1#W). From WSL with a Windows SSH alias, also pass `--windows-ssh`. The client checks the service certificate inside the tunnel. Select a different port with `--port` on both server and clients if needed. Never give a tester shell access to the server operator's account. Anyone who can read its data directory can read all histories.
+For a server on another machine, append `--ssh test-host` to each client command. Use an existing, verified OpenSSH alias with noninteractive authentication and permission to forward to the service. This uses [OpenSSH standard input and output forwarding](https://man.openbsd.org/ssh.1#W). From WSL with a Windows SSH alias, also pass `--windows-ssh`. The client checks the service certificate inside the tunnel. Select a different port with `--port` on both server and clients if needed. Never give a tester shell access to the server operator's account. The service directory includes protected account records, public keys, encrypted histories and readable metadata.
 
 Use a username of 4–24 lowercase ASCII letters, digits or underscores starting with a letter. Choose a passphrase of 15–128 characters. The older terminal workflow in `signin.py` remains available for compatibility.
 
@@ -65,7 +65,7 @@ Use a username of 4–24 lowercase ASCII letters, digits or underscores starting
 
 ## Limits
 
-The server stores readable messages and photos until the operator removes the test state. There is no end-to-end encryption, public signup, password recovery or individual message deletion. Groups and channels support photos. Direct chat remains text-only. Use a dedicated state directory per test deployment. To retire a test, stop the service and remove its complete state and any backups. Keep the account database and conversation files together when restoring state.
+The matched encrypted client and service store ciphertext for messages and photos. Contact and conversation metadata remain visible. There is no public signup, password recovery, client key recovery or individual message deletion. Groups and channels support photos. Direct chat remains text-only. Use a dedicated state directory per test deployment. To retire a test, stop the service and remove its complete state and any backups. Keep the account database and conversation files together when restoring state.
 
 This pilot assumes trusted devices and a trusted server operator. Do not use it for sensitive messages or expose the server on a public interface. Unsupported Desktop features can still appear in the UI, and their calls fail locally.
 

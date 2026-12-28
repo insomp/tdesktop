@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "core/local_login.h"
 #include "core/local_media.h"
+#include "core/local_voice.h"
+#include <QtWidgets/QComboBox>
 
 #include <QtCore/QDateTime>
 #include <QtCore/QJsonArray>
@@ -97,6 +99,7 @@ void Request(QWidget *parent, const Object &command, Callback done) {
 	if (code == u"limit"_q) return u"A storage or activity limit has been reached."_q;
 	if (code == u"invalid_image"_q) return u"This photo could not be shared. Try a smaller photo."_q;
 	if (code == u"invalid"_q) return u"Check the name or message and try again."_q;
+	if (code == u"keys"_q) return u"Encryption keys could not be verified. Check contact identities."_q;
 	if (code == u"conflict"_q) return u"Refresh the conversation before sending again."_q;
 	if (code == u"not_found"_q) return u"This item is no longer available."_q;
 	return u"Connection interrupted. Check your connection and try again."_q;
@@ -205,6 +208,8 @@ public:
 		names->addWidget(_title);
 		names->addWidget(_detail);
 		header->addLayout(names, 1);
+		_call = Button(u"Call"_q, [this] { ShowLocalGroupCall(_id, _title->text()); });
+		header->addWidget(_call);
 		_invite = Button(u"Invite"_q, [=, this] { invite(); });
 		_options = Button(u"Manage"_q, [=, this] { manage(); });
 		header->addWidget(_invite);
@@ -297,6 +302,72 @@ public:
 		if (action == SpaceAction::Join) join();
 		if (action == SpaceAction::Group) create(false);
 		if (action == SpaceAction::Channel) create(true);
+	}
+
+	void fingerprints(int id) {
+		Request(this, {
+			{ u"action"_q, u"identities"_q },
+			{ u"id"_q, id },
+		}, [=, this](const Object &result) {
+			const auto entries = result.value(u"fingerprints"_q).toObject();
+			const auto parent = id ? static_cast<QWidget*>(this) : parentWidget();
+			if (!entries.contains(_user) || (id && _id != id)) {
+				QMessageBox::warning(parent, u"Encryption keys"_q,
+					u"Could not verify these keys. Check access and contact identities before sending."_q);
+				return;
+			}
+			auto box = QDialog(parent);
+			box.setStyleSheet(Styles());
+			box.setWindowTitle(u"Encryption keys · @%1"_q.arg(_user));
+			box.setFixedWidth(540);
+			const auto layout = new QVBoxLayout(&box);
+			layout->setContentsMargins(24, 22, 24, 20);
+			layout->setSpacing(14);
+			layout->addWidget(Label(u"Verify encryption keys"_q, u"font-size: 21px; font-weight: 600;"_q));
+			const auto hint = Label(u"Keys are remembered on first contact. Compare fingerprints in person or over another trusted channel. Stop if they differ."_q);
+			hint->setWordWrap(true);
+			layout->addWidget(hint);
+			const auto names = new QComboBox(&box);
+			names->addItem(u"@%1 (you)"_q.arg(_user), _user);
+			for (const auto &name : entries.keys()) {
+				if (name != _user) names->addItem(u"@"_q + name, name);
+			}
+			layout->addWidget(names);
+			const auto code = Label({}, u"font-family: monospace; font-size: 16px; padding: 14px; background: #eff6fb;"_q);
+			code->setTextInteractionFlags(Qt::TextSelectableByMouse);
+			layout->addWidget(code);
+			const auto check = new QLineEdit(&box);
+			check->setPlaceholderText(u"Paste a fingerprint to compare"_q);
+			check->setMaxLength(120);
+			layout->addWidget(check);
+			const auto match = Label({});
+			layout->addWidget(match);
+			const auto current = [=] { return entries.value(names->currentData().toString()).toString(); };
+			const auto display = [=] {
+				auto value = current();
+				for (auto i = 56; i > 0; i -= 8) value.insert(i, i == 32 ? u'\n' : u' ');
+				code->setText(value);
+				check->clear();
+				match->clear();
+			};
+			connect(names, &QComboBox::currentIndexChanged, &box, display);
+			connect(check, &QLineEdit::textChanged, &box, [=](QString value) {
+				value = value.simplified().remove(u' ').toUpper();
+				const auto same = value == current();
+				match->setStyleSheet(same ? u"color: #177448;"_q : u"color: #b23d37;"_q);
+				match->setText(value.isEmpty() ? QString() : same
+					? u"Fingerprints match"_q : u"Fingerprints differ"_q);
+			});
+			display();
+			const auto row = new QHBoxLayout();
+			row->addWidget(Button(u"Copy fingerprint"_q, [=] {
+				QGuiApplication::clipboard()->setText(current());
+			}));
+			row->addStretch();
+			row->addWidget(Button(u"Done"_q, [&box] { box.accept(); }));
+			layout->addLayout(row);
+			box.exec();
+		});
 	}
 
 protected:
@@ -504,6 +575,7 @@ private:
 		const auto channel = space.value(u"kind"_q).toString() == u"channel"_q;
 		_title->setText(_id ? space.value(u"title"_q).toString() : u"Your conversations"_q);
 		_detail->setText(_id ? description(space) + (owner ? u" · Owner"_q : QString()) : u"Private invitations only"_q);
+		_call->setVisible(_id && !channel);
 		_invite->setVisible(owner);
 		_options->setVisible(_id != 0);
 		_filters->setVisible(_id != 0);
@@ -717,7 +789,7 @@ private:
 		_remove->setVisible(!image.isEmpty());
 	}
 
-	void sendPost() {
+	void sendPost(QJsonArray approved = {}) {
 		if (_sending || !_id || !_composer->isVisible()) return;
 		const auto text = _text->toPlainText().trimmed();
 		if (text.isEmpty() && _image.isEmpty()) return;
@@ -732,6 +804,7 @@ private:
 		const auto epoch = _epoch;
 		Request(this, {
 			{ u"action"_q, u"post"_q },
+			{ u"approved"_q, approved },
 			{ u"id"_q, _id },
 			{ u"nonce"_q, _nonce },
 			{ u"text"_q, text },
@@ -742,6 +815,27 @@ private:
 			if (epoch != _epoch) return;
 			_text->setFocus();
 			if (failed(result)) return;
+			if (result.contains(u"confirm"_q)) {
+				const auto audience = result.value(u"confirm"_q).toArray();
+				auto names = QStringList();
+				for (const auto &item : audience) {
+					const auto name = item.toString();
+					if (name != _user) names.push_back(u"@"_q + name);
+				}
+				const auto nonce = _nonce;
+				auto dialog = QMessageBox(QMessageBox::Question, u"Confirm recipients"_q,
+					u"Send encrypted posts to these members until the list changes?"_q,
+					QMessageBox::Yes | QMessageBox::No, this);
+				dialog.setDefaultButton(QMessageBox::No);
+				dialog.setTextFormat(Qt::PlainText);
+				dialog.setInformativeText(names.mid(0, 8).join(u", "_q)
+					+ (names.size() > 8 ? u" and %1 more. See details for all recipients."_q.arg(names.size() - 8) : QString()));
+				if (names.size() > 8) dialog.setDetailedText(names.join(u"\n"_q));
+				if (dialog.exec() == QMessageBox::Yes && epoch == _epoch && nonce == _nonce) {
+					sendPost(audience);
+				}
+				return;
+			}
 			_text->clear();
 			setPhoto({});
 			_jump = true;
@@ -874,11 +968,14 @@ private:
 		const auto muted = space.value(u"muted"_q).toBool();
 		auto menu = QMenu(this);
 		const auto people = menu.addAction(u"Members"_q);
+		const auto keys = menu.addAction(u"Encryption keys"_q);
 		const auto mute = menu.addAction(muted ? u"Unmute notifications"_q : u"Mute notifications"_q);
 		const auto leave = owner ? nullptr : menu.addAction(u"Leave…"_q);
 		const auto chosen = menu.exec(_options->mapToGlobal(QPoint(0, _options->height())));
 		if (!chosen || id != _id) return;
-		if (chosen == people) {
+		if (chosen == keys) {
+			fingerprints(id);
+		} else if (chosen == people) {
 			members(id, owner);
 		} else if (chosen == mute) {
 			change({
@@ -921,7 +1018,7 @@ private:
 	QPlainTextEdit *_text = nullptr;
 	QLabel *_title = nullptr, *_detail = nullptr, *_status = nullptr;
 	QLabel *_photo = nullptr, *_readOnly = nullptr;
-	QPushButton *_invite = nullptr, *_options = nullptr, *_new = nullptr;
+	QPushButton *_call = nullptr, *_invite = nullptr, *_options = nullptr, *_new = nullptr;
 	QPushButton *_remove = nullptr, *_send = nullptr, *_banner = nullptr;
 };
 
@@ -933,6 +1030,10 @@ void SetupLocalSpaces(QWidget *parent) {
 	if (!Instance && parent && !SocketPath().isEmpty()) {
 		Instance = new SpacesWindow(parent);
 	}
+}
+
+void ShowLocalFingerprints() {
+	if (Instance) Instance->fingerprints(0);
 }
 
 void ShowLocalSpaces(SpaceAction action) {

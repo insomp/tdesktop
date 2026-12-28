@@ -1,4 +1,5 @@
 """TL bodies for a single direct conversation."""
+from base64 import b64decode, b64encode
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -57,6 +58,15 @@ OUTBOX = 0x2F2F21BF
 INPUT_PEER = 0xDDE8A54C
 INPUT_MESSAGE_ID = 0xA676A322
 VECTOR = 0x1CB5C415
+PEER_USER = 0x59511722
+USER = 0xB1B8CC83
+MESSAGE = 0x7600B9D3
+EMPTY_MESSAGE = 0x90A6CA84
+
+TEXT_LIMIT = 4096
+# Leaves room for the TL headers, random_id, actor and hex encoding in a 64 KiB line.
+ENVELOPE_LIMIT = 32720
+ENVELOPE_PREFIX = 'E1.'
 
 PEOPLE = {101: 'Ada', 202: 'Bo'}
 USERNAMES = {101: 'local_ada', 202: 'local_bo'}
@@ -100,7 +110,7 @@ def vector(items=()):
 
 
 def peer(uid):
-    return tag(0x59511722) + long(uid)
+    return tag(PEER_USER) + long(uid)
 
 
 def input_peer(actor, uid):
@@ -111,7 +121,7 @@ def user(actor, uid):
     names, handles = _profiles.get()
     flags = 0x40A if uid == actor else 0x180B
     ref = b'' if uid == actor else long(PEER_REFS[actor, uid])
-    return (tag(0xB1B8CC83) + ints(flags, 0x10) + long(uid) + ref
+    return (tag(USER) + ints(flags, 0x10) + long(uid) + ref
             + string(names[uid]) + string(handles[uid]))
 
 
@@ -119,13 +129,27 @@ def users(actor, ids=PEOPLE):
     return vector(user(actor, uid) for uid in ids)
 
 
-def message(actor, row):
+def envelope(body):
+    """Check the transport encoding only. Authentication belongs to the receiving client."""
+    if not body.startswith(ENVELOPE_PREFIX) or len(body) > ENVELOPE_LIMIT:
+        raise ValueError('expected an encrypted message')
+    encoded = body[len(ENVELOPE_PREFIX):]
+    raw = b64decode(encoded, validate=True)
+    if (raw[64:70] != b'DCE1\x00\x02' or len(raw) <= 334
+            or b64encode(raw).decode('ascii') != encoded):
+        raise ValueError('invalid envelope encoding')
+    return encoded
+
+
+def message(actor, row, *, encrypted=False):
+    if encrypted:
+        envelope(row['body'])
     outgoing = actor == row['src']
     conversation = row['dst'] if outgoing else row['src']
     flags = 256 | (2 if outgoing else 0)
     if 'silent' in row.keys() and row['silent']:
         flags |= 1 << 13
-    return (tag(0x7600B9D3) + ints(flags, 0, row['mid']) + peer(row['src'])
+    return (tag(MESSAGE) + ints(flags, 0, row['mid']) + peer(row['src'])
             + peer(conversation) + ints(row['stamp']) + string(row['body']))
 
 
@@ -133,11 +157,11 @@ def state(pts, date, unread):
     return tag(STATE) + ints(pts, 0, date, 0, unread)
 
 
-def dialogs(actor, other, top, inbox, outbox, unread, *, pinned=False):
+def dialogs(actor, other, top, inbox, outbox, unread, *, pinned=False, encrypted=False):
     entry = (tag(DIALOG) + ints(4 if pinned else 0) + peer(other)
              + ints(top['mid'] if top else 0, inbox, outbox, unread, 0, 0, 0)
              + tag(NOTIFY_SETTINGS) + ints(0))
-    messages = vector([message(actor, top)]) if top else vector()
+    messages = vector([message(actor, top, encrypted=encrypted)]) if top else vector()
     return vector([entry]) + messages + vector() + users(actor)
 
 
@@ -161,7 +185,7 @@ class Reader:
     def i64(self):
         return unpack('<q', self.take(8))[0]
 
-    def text(self):
+    def text(self, maximum=4 * TEXT_LIMIT):
         n = self.take(1)[0]
         if n == 255:
             raise ValueError('bad TL length prefix')
@@ -169,7 +193,7 @@ class Reader:
             n = int.from_bytes(self.take(3), 'little')
             if n < 254:
                 raise ValueError('non-canonical TL length')
-        if n > 16384:
+        if n > maximum:
             raise ValueError('fixture payload too large')
         result = self.take(n).decode('utf-8')
         if any(self.take(-self.pos % 4)):
@@ -206,6 +230,21 @@ class Reader:
     def finish(self):
         if self.pos != len(self.data):
             raise ValueError('trailing TL data')
+
+
+def decode_send(reader, actor, *, encrypted=False):
+    flags = reader.u32()
+    if flags & ~0xE2:
+        raise ValueError('unsupported send flags')
+    other = reader.other(actor)
+    body = reader.text(ENVELOPE_LIMIT if encrypted else 4 * TEXT_LIMIT)
+    rid = reader.i64()
+    reader.finish()
+    if encrypted:
+        envelope(body)
+    elif not body.strip() or len(body) > TEXT_LIMIT:
+        raise ValueError('unsupported text size')
+    return flags, other, body, rid
 
 
 def check_dialogs(reader):

@@ -1,4 +1,7 @@
-# Phase 5 Desktop preview
+# Historical Phase 5 Desktop preview
+
+This page describes the earlier build only. For current calls, encryption,
+privacy limits and key storage, use [the encrypted Desktop guide](ENCRYPTED.md).
 
 Use the matching invitation-only [account service](ACCOUNTS.md), launcher
 and local-lab build. The Windows shortcuts open the Linux build through WSLg.

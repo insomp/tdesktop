@@ -12,6 +12,8 @@ import ssl
 import sys
 import tempfile
 
+from client_keys import ClientKeys, IdentityError
+import secure_direct
 from bridge import MAX_LINE
 from chat import check_binary, desktop_env
 import wire as w
@@ -27,7 +29,7 @@ SUPPORTED = frozenset(w.tag(method).hex().encode() for method in (
 RPC_TIMEOUT = 2.1  # Leave time for the Unix bridge's 2.5 s deadline.
 SPACE_COMMAND_LIMIT = 1024 * 1024
 SPACE_REPLY_LIMIT = 2 * 1024 * 1024
-VOICE_LIMIT = 4096  # Includes the trailing newline.
+VOICE_LIMIT = 131072  # Includes the trailing newline.
 
 
 class Rejected(Exception):
@@ -52,6 +54,8 @@ class Connection:
         if not 1 <= port <= 65535:
             raise ValueError('Invalid port.')
         self.port = port
+        self.keys = None
+        self._namespace = f"{ssh or 'loopback'}:{port}"
         self._certificate = certificate
         self.ssh = ssh
         self._executable = 'ssh.exe' if windows_ssh else 'ssh'
@@ -92,7 +96,7 @@ class Connection:
                 process.kill()
                 await process.wait()
 
-    async def _open(self, *, limit=4 * 1024 * 1024 + 256):
+    async def _open(self, *, limit=7 * 1024 * 1024 + 256):
         options = dict(ssl=self.context, server_hostname='localhost', limit=limit)
         if not self.ssh:
             return await asyncio.open_connection('127.0.0.1', self.port, **options)
@@ -150,6 +154,12 @@ class Connection:
                 if not self._token or self.revoked.is_set():
                     raise Rejected('Sign in first.')
                 fields['token'] = self._token
+            candidate = None
+            unlock = fields.pop('_unlock', True) if op == 'login' else True
+            if op == 'register':
+                candidate = await asyncio.to_thread(
+                    ClientKeys, self._namespace, fields['username'], fields['password'])
+                fields['public'] = candidate.public
             request = dict(op=op, **fields)
             try:
                 if op == 'rpc' and fields.get('body', '')[:8].lower() == SEND_PREFIX:
@@ -167,6 +177,12 @@ class Connection:
                 raise Rejected('Sign-in rejected. Check your details or try again later.')
             if 'error' in response:
                 raise ConnectionError('Service could not complete the request.')
+            if op == 'me' and self.keys is not None:
+                if self.keys.username != response.get('username'):
+                    raise IdentityError('Unexpected account')
+                if response.get('other'):
+                    self.keys.pin(response['other'], response.get('peer_key'))
+                    self.keys.peer = response['other']
             if op == 'spaces':
                 result = response.get('result')
                 if not isinstance(result, dict):
@@ -175,6 +191,14 @@ class Connection:
             if op in ('login', 'register'):
                 self.revoked.clear()
                 self._token = response['token']
+                self.keys = None
+                if unlock:
+                    public = response.get('public')
+                    if not public:
+                        raise IdentityError('The service does not support this identity')
+                    self.keys = candidate or await asyncio.to_thread(
+                        ClientKeys, self._namespace, fields['username'], fields['password'], public)
+                    self.keys.pin(fields['username'], public)
                 return {}
             if op in ('logout', 'logout_all'):
                 self._token = None
@@ -188,6 +212,7 @@ class Connection:
         channel = Connection(self._certificate, self.port, ssh=self.ssh,
                              windows_ssh=self._executable == 'ssh.exe')
         channel._token = self._token
+        channel.keys = self.keys
         channel.revoked = self.revoked
         return channel
 
@@ -201,7 +226,7 @@ class Connection:
         if self.revoked.is_set():
             raise Rejected('Session ended.')
         self._writer.transport.set_write_buffer_limits(high=4 * VOICE_LIMIT, low=VOICE_LIMIT)
-        self._writer.write(json.dumps({'op': 'voice', 'token': self._token},
+        self._writer.write(json.dumps({'op': 'voice', 'token': self._token, 'e2ee': '1'},
                                       separators=(',', ':')).encode() + b'\n')
         await asyncio.wait_for(self._writer.drain(), 2)
         return self._reader, self._writer
@@ -241,6 +266,7 @@ class Connection:
                 print('Could not confirm sign-out. Use logout-all after reconnecting.',
                       file=sys.stderr)
                 self._token = None
+        self.keys = None
         await self.close()
 
 
@@ -256,9 +282,15 @@ async def relay(connection, actor, reader, writer):
                 # Unsupported Desktop calls can otherwise queue ahead of chat on a slow link.
                 reply = 'ERR REQUEST'
             else:
-                response = await connection.request(
-                    'rpc', body=line[len(prefix):-1].decode('ascii'))
-                reply = response['reply']
+                try:
+                    if connection.keys is None or not connection.keys.peer:
+                        raise IdentityError('Missing direct chat identity')
+                    body = secure_direct.outgoing(line[len(prefix):-1].decode('ascii'),
+                                                  actor, connection.keys)
+                    response = await connection.request('rpc', body=body)
+                    reply = secure_direct.incoming(response['reply'], actor, connection.keys)
+                except ValueError:
+                    reply = 'ERR REQUEST'
             writer.write(reply.encode('ascii') + b'\n')
             await writer.drain()
     except (OSError, asyncio.TimeoutError, Rejected, ValueError):
@@ -325,7 +357,7 @@ async def launch(args):
             await connection.request('register', invite=invite, username=username, password=password)
             del invite, password
         else:
-            await connection.request('login', username=username,
+            await connection.request('login', username=username, _unlock=args.action != 'logout-all',
                                      password=getpass.getpass('Test passphrase > '))
         if args.action == 'logout-all':
             await connection.request('logout_all')

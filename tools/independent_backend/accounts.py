@@ -89,6 +89,8 @@ class Accounts:
                     username TEXT PRIMARY KEY, pair INTEGER NOT NULL REFERENCES pairs(pair),
                     actor INTEGER NOT NULL CHECK(actor IN (101,202)),
                     salt BLOB NOT NULL, verifier BLOB NOT NULL, UNIQUE(pair,actor));
+                CREATE TABLE IF NOT EXISTS identities (
+                    username TEXT PRIMARY KEY REFERENCES users(username), public TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS sessions (
                     digest BLOB PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username),
                     expires INTEGER NOT NULL);
@@ -129,7 +131,17 @@ class Accounts:
                    (_digest(token), username, now + SESSION_TTL))
         return token
 
-    def register(self, invite, username, password) -> str:
+    def identity(self, username):
+        with self._db() as db:
+            row = db.execute('SELECT public FROM identities WHERE username=?', (username,)).fetchone()
+        if not row:
+            raise AccountError()
+        return row[0]
+
+    def register(self, invite, username, password, public=None) -> str:
+        if public is not None and (not isinstance(public, str)
+                                   or not re.fullmatch('[0-9a-f]{64}', public)):
+            raise AccountError()
         digest, name, raw = _digest(invite), _name(username), _password(password)
         with self._db() as db:
             slot = db.execute('SELECT pair,actor FROM invitations WHERE digest=? AND expires>?',
@@ -145,6 +157,8 @@ class Accounts:
             if consumed.rowcount != 1:
                 raise AccountError()
             db.execute('INSERT INTO users VALUES (?,?,?,?,?)', (name, *slot, salt, verifier))
+            if public is not None:
+                db.execute('INSERT INTO identities VALUES (?,?)', (name, public))
             return self._issue(db, name, now)
 
     def login(self, username, password) -> str:

@@ -6,7 +6,10 @@ import wire as w
 
 class Lab:
     def __init__(self, path=':memory:', clock=time.time, *, welcome=False, pinned=False,
-                 sends_per_minute=None):
+                 sends_per_minute=None, encrypted=False):
+        if encrypted and welcome:
+            raise ValueError('encrypted rooms cannot add a plaintext welcome message')
+        self.encrypted = encrypted
         self.sends_per_minute = sends_per_minute
         self.pinned = pinned
         self.clock = clock
@@ -101,7 +104,7 @@ class Lab:
                                args + (length, max(0, start))).fetchall()
         rows = [m for m in rows if m['mid'] > low and (not high or m['mid'] < high)]
         head = w.tag(w.HISTORY) if len(rows) == total else w.tag(w.PAGE) + w.ints(0, total)
-        return (head + w.vector(w.message(actor, m) for m in rows)
+        return (head + w.vector(w.message(actor, m, encrypted=self.encrypted) for m in rows)
                 + w.vector() + w.vector() + w.users(actor))
 
     def _dialogs(self, actor):
@@ -113,7 +116,7 @@ class Lab:
         other = 303 - actor
         account = self._account(actor)
         return w.dialogs(actor, other, top, account['seen'], self._account(other)['seen'],
-                         account['unread'], pinned=self.pinned)
+                         account['unread'], pinned=self.pinned, encrypted=self.encrypted)
 
     def _lookup(self, actor, ids):
         results = []
@@ -121,7 +124,8 @@ class Lab:
             row = self.db.execute(
                 'SELECT * FROM messages WHERE mid=? AND (src=? OR dst=?)',
                 (mid, actor, actor)).fetchone()
-            results.append(w.message(actor, row) if row else w.tag(0x90A6CA84) + w.ints(0, mid))
+            results.append(w.message(actor, row, encrypted=self.encrypted) if row
+                           else w.tag(w.EMPTY_MESSAGE) + w.ints(0, mid))
         return w.tag(w.HISTORY) + w.vector(results) + w.vector() + w.vector() + w.users(actor)
 
     def _sync(self, actor, cursor, now):
@@ -141,7 +145,7 @@ class Lab:
         for event in rows:
             mid, pts = event['mid'], event['pts']
             if event['kind'] == 'new':
-                new.append(w.message(actor, event))
+                new.append(w.message(actor, event, encrypted=self.encrypted))
             elif event['kind'] == 'in':
                 receipts.append(w.tag(w.INBOX) + w.ints(0) + w.peer(event['src'])
                                 + w.ints(mid, event['unread'], pts, 1))
@@ -184,13 +188,7 @@ class Lab:
                 r.finish()
                 return w.tag(w.DIALOG_FILTERS) + w.ints(0) + w.vector([w.tag(w.DEFAULT_FILTER)])
             if op == w.SEND:
-                flags = r.u32()
-                if flags & ~0xE2:
-                    raise ValueError('unsupported send flags')
-                other, body, rid = r.other(actor), r.text(), r.i64()
-                r.finish()
-                if not body.strip() or len(body) > 4096:
-                    raise ValueError('unsupported text size')
+                flags, other, body, rid = w.decode_send(r, actor, encrypted=self.encrypted)
                 return self._send(actor, other, body, rid, now, silent=bool(flags & 32))
             if op == w.GET_HISTORY:
                 other = r.other(actor)

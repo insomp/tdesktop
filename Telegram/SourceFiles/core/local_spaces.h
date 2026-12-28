@@ -19,5 +19,6 @@ enum class SpaceAction {
 
 void SetupLocalSpaces(QWidget *parent);
 void ShowLocalSpaces(SpaceAction action = SpaceAction::Open);
+void ShowLocalFingerprints();
 
 } // namespace Core

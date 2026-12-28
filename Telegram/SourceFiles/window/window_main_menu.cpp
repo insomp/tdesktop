@@ -676,6 +676,10 @@ void MainMenu::setupMenu() {
 			{ &st::menuIconGroups }
 		)->setClickedCallback([] { Core::ShowLocalSpaces(); });
 		addAction(
+			rpl::single(u"Encryption keys"_q),
+			{ &st::menuIconUserShow }
+		)->setClickedCallback([] { Core::ShowLocalFingerprints(); });
+		addAction(
 			tr::lng_create_group_title(),
 			{ &st::menuIconGroups }
 		)->setClickedCallback([] { Core::ShowLocalSpaces(Core::SpaceAction::Group); });

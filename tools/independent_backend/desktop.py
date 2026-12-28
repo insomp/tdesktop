@@ -11,6 +11,8 @@ import re
 import signal
 import tempfile
 
+from client_keys import IdentityError
+from secure_spaces import SecureSpaces, CallMedia
 from bridge import MAX_LINE
 from chat import check_binary, desktop_env
 from signin import Connection, Rejected, SPACE_COMMAND_LIMIT, SPACE_REPLY_LIMIT, VOICE_LIMIT, relay
@@ -31,16 +33,15 @@ NAME = re.compile('[a-z][a-z0-9_]{3,23}')
 LOGIN_LIMIT = 4096
 SPACE_FRAME_LIMIT = 2 * SPACE_COMMAND_LIMIT + 512
 VOICE_ACTIONS = {
-    'dial': set(), 'ping': set(),
-    'accept': {'id'}, 'decline': {'id'}, 'end': {'id'}, 'audio': {'id', 'data'},
+    'dial': {'space', 'video'}, 'ping': set(),
+    'accept': {'id'}, 'decline': {'id'}, 'end': {'id'},
+    'audio': {'id', 'data'}, 'video': {'id', 'data'},
 }
 VOICE_EVENTS = {
-    'ready': {'peer'}, 'ringing': {'id'}, 'incoming': {'id'}, 'connected': {'id'},
-    'ended': {'id', 'reason'}, 'audio': {'id', 'data'}, 'error': {'reason'}, 'pong': set(),
-}
-VOICE_REASONS = {
-    'error': {'offline', 'busy', 'limit', 'unavailable', 'invalid', 'denied'},
-    'ended': {'declined', 'ended', 'timeout', 'disconnected', 'cancelled', 'answered_elsewhere'},
+    'ready': {'peer'}, 'ended': {'id', 'reason'}, 'error': {'reason'}, 'pong': set(),
+    'audio': {'id', 'sender', 'data'}, 'video': {'id', 'sender', 'data'},
+    **{kind: {'id', 'space', 'video', 'caller', 'members', 'title'}
+       for kind in ('ringing', 'incoming', 'connected', 'roster')},
 }
 
 
@@ -61,18 +62,34 @@ def unique_fields(items):
 
 def voice_frame(line, *, server):
     data = json.loads(line.decode('utf-8'), object_pairs_hook=unique_fields)
-    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+    if not isinstance(data, dict):
         raise ValueError()
     key, schema = ('event', VOICE_EVENTS) if server else ('action', VOICE_ACTIONS)
     kind = data.get(key)
-    if kind not in schema or set(data) - {key} != schema[kind]:
+    if not isinstance(kind, str) or kind not in schema or set(data) - {key} != schema[kind]:
+        raise ValueError()
+    if any(type(v) is not str for k, v in data.items() if k not in ('space', 'video', 'members')):
         raise ValueError()
     if 'id' in data and not re.fullmatch('[0-9a-f]{32}', data['id']):
         raise ValueError()
-    if 'reason' in data and data['reason'] not in VOICE_REASONS[kind]:
+    if 'reason' in data and not re.fullmatch('[a-z_]{1,32}', data['reason']):
         raise ValueError()
-    if kind == 'audio' and not 1 <= len(b64decode(data['data'], validate=True)) <= 1275:
+    if 'space' in data and (type(data['space']) is not int or not 0 <= data['space'] < (1 << 31)
+                            or type(data['video']) is not bool):
         raise ValueError()
+    if 'members' in data and (not isinstance(data['members'], list) or len(data['title']) > 80
+                              or not NAME.fullmatch(data['caller'])
+                              or any(type(n) is not str for n in data['members'])):
+        raise ValueError()
+    if kind in ('audio', 'video'):
+        if server:
+            if not NAME.fullmatch(data['sender']) or not 0 < len(data['data']) <= (
+                    8192 if kind == 'audio' else 122880):
+                raise ValueError()
+        else:
+            size = len(b64decode(data['data'], validate=True))
+            if not (1 <= size <= 1275 if kind == 'audio' else size <= 65536):
+                raise ValueError()
     return data
 
 
@@ -140,6 +157,7 @@ class Controller:
         self.endpoint = folder / 'chat.sock'
         self._auth = self._bridge = None
         self._spaces = None
+        self._secure = None
         self._username = None
         self._peer = None
         self._voice = False
@@ -206,6 +224,8 @@ class Controller:
         self._bridge = await asyncio.start_unix_server(
             lambda r, w: self.forward(actor, r, w), self.endpoint, limit=MAX_LINE)
         self.endpoint.chmod(0o600)
+        self._spaces = self.connection.session_channel()
+        self._secure = SecureSpaces(self._spaces)
         self._peer = other
         self._active.set()
         return {'status': 'ready', 'actor': actor, 'username': self._username, 'other': other}
@@ -215,12 +235,17 @@ class Controller:
             if self._stopping or not self._active.is_set() or self.connection.revoked.is_set():
                 return {'error': 'denied'}
             try:
-                if self._spaces is None:
-                    self._spaces = self.connection.session_channel()
-                result = await self._spaces.request('spaces', command=fields['command'])
+                command = json.loads(fields['command'], object_pairs_hook=unique_fields)
+                if not isinstance(command, dict):
+                    raise ValueError()
+                result = await asyncio.wait_for(self._secure.handle(command), 36)
                 if self._stopping or self.connection.revoked.is_set():
                     return {'error': 'denied'}
                 return result
+            except IdentityError:
+                return {'error': 'keys'}
+            except (KeyError, TypeError):
+                return {'error': 'invalid'}
             except Rejected:
                 return {'error': 'denied'}
             except (OSError, ValueError, RecursionError, asyncio.TimeoutError):
@@ -239,6 +264,8 @@ class Controller:
                 return error('denied')
             try:
                 if op != 'poll':
+                    if op == 'logout_all':
+                        fields['_unlock'] = False
                     await self.connection.request('login' if op == 'logout_all' else op, **fields)
                     self._username = fields['username']
                     fields.clear()
@@ -247,6 +274,10 @@ class Controller:
                         self._username = None
                         return {'status': 'revoked'}
                 return await self.profile()
+            except IdentityError:
+                self._username = None
+                await self.connection.finish()
+                return error('keys')
             except Rejected:
                 code = 'expired' if self._username else 'denied'
                 self._username = None
@@ -297,6 +328,7 @@ class Controller:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def voice_session(self, channel, reader, writer):
+        media = CallMedia(self._secure)
         ready = asyncio.get_running_loop().create_future()
         writer.transport.set_write_buffer_limits(high=4 * VOICE_LIMIT, low=VOICE_LIMIT)
 
@@ -306,7 +338,11 @@ class Controller:
                     remote = await ready
                     if self.connection.revoked.is_set():
                         return
-                    await write_voice(remote, frame)
+                    frame = await media.outbound(frame)
+                    if frame is not None:
+                        await write_voice(remote, frame)
+            except IdentityError:
+                return {'event': 'error', 'reason': 'keys'}
             except (ValueError, RecursionError):
                 return {'event': 'error', 'reason': 'invalid'}
 
@@ -327,7 +363,9 @@ class Controller:
                     ready.set_result(remote)
                 elif kind == 'ready':
                     raise ValueError()
-                await write_voice(writer, frame)
+                frame = await media.inbound(frame)
+                if frame is not None:
+                    await write_voice(writer, frame)
             if not ready.done():
                 raise ConnectionError()
 
@@ -360,6 +398,8 @@ class Controller:
             finally:
                 # Let a final hangup reach the peer on an ordinary UI disconnect.
                 await channel.close(abort=self._stopping or self.connection.revoked.is_set())
+        except IdentityError:
+            return {'event': 'error', 'reason': 'keys'}
         except Rejected:
             return {'event': 'error', 'reason': 'denied'}
         except (OSError, ValueError, RecursionError, asyncio.TimeoutError):
@@ -418,6 +458,13 @@ async def run_window(binary, controller, folder):
     env = desktop_env('', endpoint=controller.endpoint)
     env.pop('TDESKTOP_LAB_ACTOR', None)
     env.update(TDESKTOP_LAB_LOGIN=str(controller.login), TMPDIR=str(folder))
+    if controller.connection._executable == 'ssh.exe':
+        script = Path(__file__).with_name('windows_camera.ps1').resolve(strict=True)
+        convert = await asyncio.create_subprocess_exec(
+            'wslpath', '-w', str(script), stdout=asyncio.subprocess.PIPE)
+        path, _ = await convert.communicate()
+        if convert.returncode == 0 and path.strip():
+            env['TDESKTOP_LAB_CAMERA'] = path.decode().strip()
     child = await asyncio.create_subprocess_exec(str(binary), env=env)
     closed = asyncio.create_task(child.wait())
     revoked = asyncio.create_task(controller.watch())

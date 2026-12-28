@@ -1,6 +1,8 @@
 # Operating the private Desktop service
 
-This guide is for an operator on Linux. The preconfigured Windows shortcuts
+This guide is for an operator on Linux. The [encrypted version](ENCRYPTED.md)
+needs fresh service state. Client identity backups are the user's responsibility
+and must remain separate from server backups. The preconfigured Windows shortcuts
 already start a separate on-demand instance. Keep its directory and port
 separate from the optional supervised service below. Never start both managers
 on the same data. All listeners bind to 127.0.0.1. No public endpoint, firewall
@@ -87,11 +89,15 @@ SQLite's backup API copies the account and room databases. The tool removes
 session, login-attempt and invitation rows in the copy. It excludes the TLS
 private key. Database checks and SHA-256 checksums help catch damaged files.
 Checksums do not authenticate a snapshot. Use only trusted operator-controlled
-snapshots. They still contain readable histories, photos, usernames and
+snapshots. They include encrypted histories, photos, visible metadata, usernames and
 password verifiers. Use protected storage, restrict access and apply an
 explicit retention schedule.
 
 ## Recover to a new directory
+
+Keep the same client service namespace when changing the server certificate.
+Have each user retain their existing local key files. The operator cannot
+recover them from the snapshot.
 
 Stop the service before switching directories. Never overwrite the current
 state. Choose an unused destination. The tool checks the file list and

@@ -1,6 +1,5 @@
 """Persistent groups and channels for authenticated Desktop accounts."""
 from base64 import b64decode, b64encode
-from binascii import Error
 from hashlib import sha256
 import re
 import secrets
@@ -22,7 +21,7 @@ FIELDS = {
     'invite': {'id'},
     'join': {'code'},
     'history': {'id', 'before'},
-    'search': {'id', 'before', 'query', 'saved'},
+    'search': {'id', 'before', 'saved'},
     'bookmark': {'id', 'post', 'saved'},
     'members': {'id'},
     'remove': {'id', 'username'},
@@ -43,102 +42,25 @@ def _check(condition, code='invalid'):
         raise _Rejected(code)
 
 
-def _jpeg(data):
-    def check(valid):
-        _check(valid, 'invalid_image')
-
-    check(data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9'))
-    pos = 2
-    components, seen, quant, huffman = {}, set(), set(), set()
-    progressive = False
-    scans = 0
-    for _ in range(4096):
-        check(pos < len(data) and data[pos] == 255)
-        while pos < len(data) and data[pos] == 255:
-            pos += 1
-        check(pos < len(data))
-        marker = data[pos]
-        pos += 1
-        if marker == 0xd9:
-            check(pos == len(data) and scans and seen == components.keys())
-            return
-        size = int.from_bytes(data[pos:pos + 2], 'big')
-        check(size >= 2 and pos + size <= len(data))
-        part = data[pos + 2:pos + size]
-        pos += size
-        if marker in (0xc0, 0xc2):
-            check(not components and len(part) >= 6 and part[0] == 8)
-            check(0 < int.from_bytes(part[1:3], 'big') <= 2048)
-            check(0 < int.from_bytes(part[3:5], 'big') <= 2048)
-            check(part[5] in (1, 3, 4) and len(part) == 6 + 3 * part[5])
-            progressive = marker == 0xc2
-            for i in range(6, len(part), 3):
-                channel, sample, table = part[i:i + 3]
-                check(channel not in components and table <= 3)
-                check(1 <= sample >> 4 <= 4 and 1 <= sample & 15 <= 4)
-                components[channel] = table
-        elif marker in (0xdb, 0xc4):
-            check(part)
-            i = 0
-            while i < len(part):
-                table = part[i]
-                check(table >> 4 <= 1 and table & 15 <= 3)
-                if marker == 0xdb:
-                    quant.add(table & 15)
-                    i += 1 + (128 if table >> 4 else 64)
-                else:
-                    count = sum(part[i + 1:i + 17])
-                    check(1 <= count <= 256)
-                    huffman.add(table)
-                    i += 17 + count
-                check(i <= len(part))
-        elif marker == 0xda:
-            scans += 1
-            check(scans <= 128 and part and 1 <= part[0] <= len(components))
-            check(len(part) == 4 + 2 * part[0])
-            start, end, approx = part[-3:]
-            if progressive:
-                check(0 <= start <= end <= 63 and (end == 0 if start == 0 else part[0] == 1))
-                check(approx >> 4 <= 13 and approx & 15 <= 13)
-            else:
-                check((start, end, approx) == (0, 63, 0))
-            selected = set()
-            for i in range(1, 1 + 2 * part[0], 2):
-                channel, tables = part[i:i + 2]
-                check(channel not in selected and components.get(channel) in quant)
-                if not start and not approx >> 4:
-                    check(tables >> 4 in huffman)
-                if end:
-                    check((0x10 | (tables & 15)) in huffman)
-                selected.add(channel)
-            if not start:
-                seen.update(selected)
-            first = pos
-            while True:
-                pos = data.find(b'\xff', pos)
-                check(first <= pos < len(data) - 1)
-                if data[pos + 1] != 0 and not 0xd0 <= data[pos + 1] <= 0xd7:
-                    break
-                pos += 2
-            check(pos > first)
-        elif marker == 0xdd:
-            check(len(part) == 2)
-        else:
-            check(0xe0 <= marker <= 0xef or marker == 0xfe)
-    raise _Rejected('invalid_image')
+def _envelope(value, maximum):
+    _check(type(value) is str and 0 < len(value) <= 4 * ((maximum + 29000) // 3 + 1))
+    packet = b64decode(value, validate=True)
+    count = int.from_bytes(packet[68:70], 'big')
+    _check(packet[64:68] == b'DCE1' and 1 <= count <= MAX_MEMBERS)
+    _check(0 <= len(packet) - 110 - count * 112 <= maximum)
+    return packet
 
 
-def _image(value):
-    _check(type(value) is str and len(value) <= 4 * ((MAX_IMAGE + 2) // 3), 'invalid_image')
-    if not value:
-        return None
-    try:
-        data = b64decode(value, validate=True)
-    except (ValueError, Error):
-        raise _Rejected('invalid_image') from None
-    _check(len(data) <= MAX_IMAGE and b64encode(data).decode('ascii') == value, 'invalid_image')
-    _jpeg(data)
-    return data
+def _audience(packet):
+    end = 70 + int.from_bytes(packet[68:70], 'big') * 112
+    return [packet[pos:pos + 32].hex() for pos in range(70, end, 112)]
+
+
+def _directory(db, space):
+    return dict(db.execute("""
+        SELECT m.username,k.public FROM space_members m
+        JOIN identities k ON k.username=m.username WHERE m.space=?
+    """, (space,)))
 
 
 def _parse(command):
@@ -172,18 +94,10 @@ def _parse(command):
         _check(type(args['muted']) is bool)
     elif action in ('search', 'bookmark'):
         _check(type(args['saved']) is bool)
-        if action == 'search':
-            query = args['query']
-            _check(type(query) is str and len(query) <= 128 and '\x00' not in query)
-            query.encode('utf-8')
-            args['query'] = query.strip()
-            _check(args['query'] or args['saved'])
     elif action == 'post':
-        text = args['text']
-        _check(type(text) is str and len(text) <= 4096 and '\x00' not in text)
-        text.encode('utf-8')
-        args['image'] = _image(args['image'])
-        _check(text.strip() or args['image'])
+        _check(type(args['image']) is str)
+        args['body_packet'] = _envelope(args['text'], 16385)
+        args['image'] = _envelope(args['image'], MAX_IMAGE) if args['image'] else None
     return action, args
 
 
@@ -203,7 +117,7 @@ def _list(db, user):
                (SELECT count(*) FROM space_members WHERE space=s.id),
                (SELECT count(*) FROM space_posts
                 WHERE space=s.id AND id>m.seen AND sender!=m.username),
-               p.id,p.sender,substr(p.body,1,120)
+               p.id,p.sender
         FROM space_members m JOIN spaces s ON s.id=m.space
         LEFT JOIN space_posts p ON p.id=(SELECT max(id) FROM space_posts WHERE space=s.id)
         WHERE m.username=? ORDER BY p.id DESC,s.id DESC
@@ -211,8 +125,8 @@ def _list(db, user):
     return {'spaces': [
         dict(id=space, title=title, kind=kind, owner=owner, muted=bool(muted),
              count=count, unread=unread, last=last or 0, sender=sender or '',
-             preview=preview or ('Photo' if last else ''))
-        for space, title, kind, owner, muted, count, unread, last, sender, preview in rows
+             preview='Encrypted message' if last else '')
+        for space, title, kind, owner, muted, count, unread, last, sender in rows
     ]}, set()
 
 
@@ -260,29 +174,17 @@ def _join(db, user, digest):
 
 def _history(db, user, command):
     space, before = command['id'], command['before']
-    query = command.get('query', '').casefold()
     saved = command.get('saved', False)
-    if query:
-        db.create_function('matches_text', 1, lambda value: query in value.casefold())
-    filters = ['p.space=?']
-    values = [user, space]
-    if before:
-        filters.append('p.id<?')
-        values.append(before)
-    if saved:
-        filters.append('b.post IS NOT NULL')
-    if query:
-        filters.append('matches_text(p.body)')
-    where = ' AND '.join(filters)
-    rows = db.execute(f"""
-        SELECT p.id,p.sender,p.body,p.stamp,p.image IS NOT NULL,b.post IS NOT NULL
-        FROM space_posts p LEFT JOIN space_bookmarks b
-        ON b.username=? AND b.space=p.space AND b.post=p.id
-        WHERE {where} ORDER BY p.id DESC LIMIT ?
-    """, (*values, PAGE_SIZE + 1)).fetchall()
-    posts = [dict(id=mid, sender=sender, text=text, date=stamp,
+    rows = db.execute("""
+        SELECT p.id,p.sender,p.body,p.stamp,p.image IS NOT NULL,b.post IS NOT NULL,p.nonce,k.public
+        FROM space_posts p JOIN identities k ON k.username=p.sender
+        LEFT JOIN space_bookmarks b ON b.username=? AND b.space=p.space AND b.post=p.id
+        WHERE p.space=? AND (?=0 OR p.id<?) AND (?=0 OR b.post IS NOT NULL)
+        ORDER BY p.id DESC LIMIT ?
+    """, (user, space, before, before, saved, PAGE_SIZE + 1)).fetchall()
+    posts = [dict(id=mid, sender=sender, text=text, date=stamp, nonce=nonce, public=public,
                   image=bool(image), saved=bool(marked))
-             for mid, sender, text, stamp, image, marked in reversed(rows[:PAGE_SIZE])]
+             for mid, sender, text, stamp, image, marked, nonce, public in reversed(rows[:PAGE_SIZE])]
     return {'posts': posts, 'more': len(rows) > PAGE_SIZE}, set()
 
 
@@ -305,6 +207,10 @@ def _post(db, user, space, args):
     if old:
         _check(old[1:] == (space, body, image), 'conflict')
         return {'id': old[0]}, set()
+    directory = _directory(db, space)
+    audience = [directory[name] for name in sorted(directory)]
+    _check(len(directory) == len(_members(db, space)) and _audience(args['body_packet']) == audience
+           and (not image or _audience(image) == audience), 'conflict')
     size = len(body.encode('utf-8')) + len(image or b'')
     changed = db.execute('UPDATE spaces SET used=used+? WHERE id=? AND used<=?',
                          (size, space, MAX_STORAGE - size))
@@ -368,7 +274,7 @@ class Spaces:
                 return self._member_request(db, username, action, args)
         except _Rejected as error:
             return {'error': str(error)}, set()
-        except UnicodeError:
+        except (TypeError, ValueError):
             return {'error': 'invalid'}, set()
         except (AccountError, OSError):
             return {'error': 'unavailable'}, set()
@@ -377,17 +283,18 @@ class Spaces:
     def _member_request(db, user, action, args):
         space = args['id']
         row = db.execute("""
-            SELECT s.owner,s.kind FROM spaces s JOIN space_members m ON s.id=m.space
+            SELECT s.owner,s.kind,s.title FROM spaces s JOIN space_members m ON s.id=m.space
             WHERE s.id=? AND m.username=?
         """, (space, user)).fetchone()
         _check(row, 'denied')
-        owner, kind = row
+        owner, kind = row[:2]
         if action in ('invite', 'remove'):
             _check(user == owner, 'denied')
         if action == 'invite':
             return _invite(db, space)
         if action == 'members':
-            return {'members': [owner] + sorted(_members(db, space) - {owner})}, set()
+            return {'members': [owner] + sorted(_members(db, space) - {owner}),
+                    'keys': _directory(db, space), 'kind': kind, 'title': row[2]}, set()
         if action in ('remove', 'leave'):
             target = args.get('username', user)
             _check(target != owner, 'owner_required')
@@ -403,10 +310,13 @@ class Spaces:
             _check(kind == 'group' or user == owner, 'read_only')
             return _post(db, user, space, args)
         if action == 'image':
-            row = db.execute('SELECT image FROM space_posts WHERE space=? AND id=?',
-                             (space, args['post'])).fetchone()
+            row = db.execute("""
+                SELECT p.image,p.nonce,p.sender,k.public FROM space_posts p
+                JOIN identities k ON k.username=p.sender WHERE p.space=? AND p.id=?
+            """, (space, args['post'])).fetchone()
             _check(row and row[0], 'not_found')
-            return {'image': b64encode(row[0]).decode('ascii')}, set()
+            return {'image': b64encode(row[0]).decode('ascii'), 'nonce': row[1],
+                    'sender': row[2], 'public': row[3]}, set()
         if action == 'read':
             mid = args['through']
             if mid:

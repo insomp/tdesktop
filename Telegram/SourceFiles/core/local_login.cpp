@@ -349,6 +349,9 @@ private:
 				_message->setStyleSheet(u"color: #16724e;"_q);
 				_message->setText(u"Signed out on all devices."_q);
 			}
+		} else if (code == u"keys"_q) {
+			showPage(Page::Login);
+			error(u"Cannot verify the encryption keys. Check the original device and key files."_q, _secret);
 		} else if (code == u"expired"_q) {
 			showPage(Page::Login);
 			error(u"Your session ended. Sign in again."_q, _secret);

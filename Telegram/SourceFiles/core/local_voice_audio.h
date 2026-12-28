@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include <QtCore/QByteArray>
+#include <QtCore/QString>
 
 #include <al.h>
 #include <alc.h>
@@ -32,12 +33,7 @@ public:
 			return true;
 		}
 		_failed = false;
-		auto error = OPUS_OK;
-		_decoder = opus_decoder_create(kRate, 1, &error);
-		if (!_decoder
-			|| error != OPUS_OK
-			|| !openPlayback()
-			|| (!_muted && !openCapture())) {
+		if (!openPlayback() || (!_muted && !openCapture())) {
 			fail();
 			return false;
 		}
@@ -49,27 +45,28 @@ public:
 		_muted = false;
 		if (_context) {
 			inContext([&] {
-				if (_source) {
-					alSourceStop(_source);
-					alDeleteSources(1, &_source);
-				}
-				if (_buffers.front()) {
-					alDeleteBuffers(kBuffers, _buffers.data());
+				for (auto &stream : _streams) {
+					if (stream.source) {
+						alSourceStop(stream.source);
+						alDeleteSources(1, &stream.source);
+					}
+					if (stream.buffers.front()) {
+						alDeleteBuffers(kBuffers, stream.buffers.data());
+					}
 				}
 			});
 			alcDestroyContext(_context);
 			_context = nullptr;
-			_source = 0;
-			_buffers.fill(0);
-			_next = 0;
 		}
 		if (_output) {
 			alcCloseDevice(_output);
 			_output = nullptr;
 		}
-		if (_decoder) {
-			opus_decoder_destroy(_decoder);
-			_decoder = nullptr;
+		for (auto &stream : _streams) {
+			if (stream.decoder) {
+				opus_decoder_destroy(stream.decoder);
+			}
+			stream = Stream();
 		}
 	}
 
@@ -134,8 +131,30 @@ public:
 		return packet;
 	}
 
-	void play(const QByteArray &opus) {
-		if (!_context || opus.isEmpty() || opus.size() > kPacketLimit) {
+	void remove(const QString &sender) {
+		if (!_context || sender.isEmpty()) {
+			return;
+		}
+		for (auto &stream : _streams) {
+			if (stream.sender != sender) {
+				continue;
+			}
+			const auto stopped = inContext([&] {
+				alSourceStop(stream.source);
+				alSourcei(stream.source, AL_BUFFER, 0);
+			});
+			if (!stopped || opus_decoder_ctl(stream.decoder, OPUS_RESET_STATE) != OPUS_OK) {
+				fail();
+				return;
+			}
+			stream.sender.clear();
+			stream.next = 0;
+			return;
+		}
+	}
+
+	void play(const QString &sender, const QByteArray &opus) {
+		if (!_context || sender.isEmpty() || opus.isEmpty() || opus.size() > kPacketLimit) {
 			return;
 		}
 		const auto data = reinterpret_cast<const unsigned char*>(
@@ -145,12 +164,22 @@ public:
 			|| opus_packet_get_nb_samples(data, size, kRate) != kSamples) {
 			return;
 		}
-		auto samples = Frame();
-		if (opus_decode(_decoder, data, size, samples.data(), kSamples, 0)
-			!= kSamples) {
+		const auto stream = findStream(sender);
+		if (!stream) {
 			return;
 		}
-		if (!inContext([&] { enqueue(samples); })) {
+		auto samples = Frame();
+		const auto count = opus_decode(
+			stream->decoder,
+			data,
+			size,
+			samples.data(),
+			kSamples,
+			0);
+		if (count != kSamples) {
+			return;
+		}
+		if (!inContext([&] { enqueue(*stream, samples); })) {
 			fail();
 		}
 	}
@@ -168,6 +197,29 @@ private:
 	using Frame = std::array<opus_int16, kSamples>;
 	using SetThread = ALCboolean (ALC_APIENTRY *)(ALCcontext*);
 	using GetThread = ALCcontext *(ALC_APIENTRY *)();
+
+	struct Stream {
+		QString sender;
+		OpusDecoder *decoder = nullptr;
+		ALuint source = 0;
+		std::array<ALuint, kBuffers> buffers = {};
+		int next = 0;
+	};
+
+	[[nodiscard]] Stream *findStream(const QString &sender) {
+		auto empty = static_cast<Stream*>(nullptr);
+		for (auto &stream : _streams) {
+			if (stream.sender == sender) {
+				return &stream;
+			} else if (stream.sender.isEmpty()) {
+				empty = &stream;
+			}
+		}
+		if (empty) {
+			empty->sender = sender;
+		}
+		return empty;
+	}
 
 	void fail() {
 		_failed = true;
@@ -233,11 +285,23 @@ private:
 			? alcGetEnumValue(_output, "ALC_CONNECTED")
 			: 0;
 		_context = alcCreateContext(_output, nullptr);
-		return _context && inContext([&] {
-			alGenSources(1, &_source);
-			alGenBuffers(kBuffers, _buffers.data());
-			alSourcei(_source, AL_SOURCE_RELATIVE, AL_TRUE);
-			alSourcef(_source, AL_ROLLOFF_FACTOR, 0.f);
+		if (!_context) {
+			return false;
+		}
+		for (auto &stream : _streams) {
+			auto error = OPUS_OK;
+			stream.decoder = opus_decoder_create(kRate, 1, &error);
+			if (!stream.decoder || error != OPUS_OK) {
+				return false;
+			}
+		}
+		return inContext([&] {
+			for (auto &stream : _streams) {
+				alGenSources(1, &stream.source);
+				alGenBuffers(kBuffers, stream.buffers.data());
+				alSourcei(stream.source, AL_SOURCE_RELATIVE, AL_TRUE);
+				alSourcef(stream.source, AL_ROLLOFF_FACTOR, 0.f);
+			}
 		});
 	}
 
@@ -257,49 +321,47 @@ private:
 		return ok;
 	}
 
-	void enqueue(const Frame &samples) {
+	void enqueue(Stream &stream, const Frame &samples) {
+		const auto source = stream.source;
 		auto state = ALint(0);
 		auto processed = ALint(0);
 		auto queued = ALint(0);
-		alGetSourcei(_source, AL_BUFFERS_PROCESSED, &processed);
+		alGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
 		if (processed > 0) {
 			auto done = std::array<ALuint, kBuffers>();
-			alSourceUnqueueBuffers(_source, processed, done.data());
+			alSourceUnqueueBuffers(source, processed, done.data());
 		}
-		alGetSourcei(_source, AL_BUFFERS_QUEUED, &queued);
+		alGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
 		if (queued >= kBuffers) {
 			return;
 		}
-		const auto buffer = _buffers[_next];
+		const auto buffer = stream.buffers[stream.next];
 		alBufferData(
 			buffer,
 			AL_FORMAT_MONO16,
 			samples.data(),
 			kSamples * sizeof(opus_int16),
 			kRate);
-		alSourceQueueBuffers(_source, 1, &buffer);
-		_next = (_next + 1) % kBuffers;
-		alGetSourcei(_source, AL_SOURCE_STATE, &state);
+		alSourceQueueBuffers(source, 1, &buffer);
+		stream.next = (stream.next + 1) % kBuffers;
+		alGetSourcei(source, AL_SOURCE_STATE, &state);
 		if (state != AL_PLAYING) {
 			if (queued > 0) {
-				alSourcei(_source, AL_BUFFER, 0);
-				alSourceQueueBuffers(_source, 1, &buffer);
+				alSourcei(source, AL_BUFFER, 0);
+				alSourceQueueBuffers(source, 1, &buffer);
 			}
-			alSourcePlay(_source);
+			alSourcePlay(source);
 		}
 	}
 
 	OpusEncoder *_encoder = nullptr;
-	OpusDecoder *_decoder = nullptr;
+	std::array<Stream, 5> _streams = {};
 	ALCdevice *_input = nullptr;
 	ALCdevice *_output = nullptr;
 	ALCcontext *_context = nullptr;
 	SetThread _setThread = nullptr;
 	GetThread _getThread = nullptr;
 	ALCenum _connected = 0;
-	ALuint _source = 0;
-	std::array<ALuint, kBuffers> _buffers = {};
-	int _next = 0;
 	bool _muted = false;
 	bool _failed = false;
 

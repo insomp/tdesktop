@@ -1,6 +1,6 @@
 # Desktop Chat test plan
 
-The regression suite exercises account storage, TLS, the native login controller and message persistence. The end-to-end scenario opens the compiled Desktop application and uses the real forms, pinned conversation and composer. Both use disposable accounts. Never run them with real messages, a normal Telegram binary or a live account database.
+The original regression suite predates end-to-end encryption. Install the new client dependencies and use disposable identity directories before adapting it to this preview. It exercises account storage, TLS, the native login controller and message persistence. The end-to-end scenario opens the compiled Desktop application and uses the real forms, pinned conversation and composer. Both use disposable accounts. Never run them with real messages, a normal Telegram binary or a live account database.
 
 ## Run the regression suite
 
@@ -102,9 +102,26 @@ verification session. They are outside the existing automated Desktop scenario.
 | OPS-01 | Start a disposable supervised instance. Check readiness with the correct certificate and an unrelated certificate. Exercise the restart policy in isolation. | Correct identity and schema pass. The unrelated certificate fails. The unit remains loopback-only and respects restart limits. |
 | OPS-02 | Attempt a backup during service activity. Then stop, back up and restore to an unused directory. Try a damaged snapshot and an existing destination separately. | Live backup is refused. Recovery preserves accounts, histories and bookmarks, rotates TLS identity and invalidates old codes and sessions. Invalid recovery cannot overwrite the original. |
 
+## Deferred encrypted Desktop cases
+
+Run these scenarios later with a separate service, temporary client data
+directories and authorized devices. Earlier unencrypted fixtures require
+updates for the new registration public key and encrypted wire format.
+
+| ID | Action | Expected result |
+| --- | --- | --- |
+| ENC-01 | Register a pair, compare fingerprints out of band, restart, unlock and sign in. Try a clean user profile. | Each identity remains stable. A missing private key blocks chat without changing the stored public identity. |
+| ENC-02 | Send a unique text and photo in direct and group contexts as supported. Inspect disposable service records and frames. | Direct messages, posts, photos and audio/video packets are encrypted. Clear search text stays local. No private key reaches the service. |
+| ENC-03 | Introduce corrupted ciphertext, a different signing identity or an earlier-call frame in a disposable setup. | The client refuses substitution and rejects unauthenticated content. No plaintext downgrade occurs. |
+| ENC-04 | Add and remove members around a bookmarked post. Search before and after the membership change. | Newly added members cannot decrypt earlier content. The sender confirms changed recipients. Former members receive no further content. |
+| VID-01 | Place a paired video call, answer with audio, then enable and disable each camera. Deny camera access separately. | No video before opt-in. Camera-off removes the tile image. Capture failure leaves working audio connected. |
+| VID-02 | Start a private group call, answer on two contacts, vary order, remove a participant and hang up. Try a channel and a seven-person group. | Each active peer has its own playback and tile. Removed users lose access. Two peers can remain in the call. Unsupported call targets are refused. |
+| VID-03 | Close the call, disconnect the tunnel, sign out and revoke the account during separate sessions. | Capture stops and no media helper remains active. No frames are replayed after reconnect. |
+| ENC-05 | Recover a service snapshot and reissue its public certificate, preserving each client identity directory. | A fresh login with the original local identity opens prior encrypted content. A service backup alone provides no client identity. |
+
 ## Test data and deployment limits
 
-- Use one private service directory per test deployment. Protect the operator account. Only the two members can access their pair through the service. The operator and anyone with filesystem access to the state can read all plaintext. Usernames are also visible to fellow members of a group or channel.
+- Use one private service directory per test deployment. Protect the operator account. Only the two members can access their pair through the service. The operator has access to server metadata and encrypted history. Protect local client identity files separately. Usernames are also visible to fellow members of a group or channel.
 - Message text, shared photos, send identifiers, delivery events and account records remain until the test deployment is retired. Stop the service after a test campaign, close all clients, and remove the complete disposable state directory and any copies or backups. A logout revokes sessions only. Do not restore an account database separately from its room files.
 - Each invitation expires after 24 hours and is single-use. Device tokens expire after 30 days. The service limits login attempts, concurrent password checks and sends. For suspected abuse, revoke affected sessions, restrict access to the private host and stop the test service as needed. Use separate deployments when testers must not share an operator.
-- Transport uses TLS. Messages are readable by the server. A real-user pilot requires an independently reviewed end-to-end encryption design covering identity verification, device enrollment, key rotation, recovery and device removal. It also requires per-conversation deletion and retention enforcement, abuse reporting and blocking, and a documented operator access policy. These remain outside the synthetic test deployment.
+- Transport uses TLS. The encrypted build additionally protects content between clients. A real-user pilot requires an independently reviewed end-to-end encryption design covering identity verification, device enrollment, key rotation, recovery and device removal. It also requires per-conversation deletion and retention enforcement, abuse reporting and blocking, and a documented operator access policy. These remain outside the synthetic test deployment.
