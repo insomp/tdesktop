@@ -3,6 +3,7 @@ from pathlib import Path
 import secrets
 import tempfile
 import unittest
+from unittest.mock import AsyncMock
 
 import wire as w
 from hub import Hub, initialize
@@ -70,6 +71,26 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await reader.readline(), b'ERR ACTOR\n')
                 self.assertTrue((await reader.readline()).startswith(
                     b'OK ' + w.tag(w.STATE).hex().encode()))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_unsupported_calls_do_not_queue_on_the_remote_connection(self):
+        first, _ = await self.register()
+        first.request = AsyncMock(wraps=first.request)
+        endpoint = self.root / 'relay.sock'
+        server = await asyncio.start_unix_server(
+            lambda r, w: relay(first, 101, r, w), path=endpoint)
+        async with server:
+            reader, writer = await asyncio.open_unix_connection(endpoint)
+            try:
+                valid = w.tag(w.GET_STATE).hex().upper()
+                writer.write(b'101 ffffffff\n' * 30 + b'101 ' + valid.encode() + b'\n')
+                await writer.drain()
+                for _ in range(30):
+                    self.assertEqual(await reader.readline(), b'ERR REQUEST\n')
+                self.assertTrue((await reader.readline()).startswith(b'OK '))
+                first.request.assert_awaited_once_with('rpc', body=valid)
             finally:
                 writer.close()
                 await writer.wait_closed()

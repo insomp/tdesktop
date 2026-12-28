@@ -14,10 +14,16 @@ import tempfile
 
 from bridge import MAX_LINE
 from chat import check_binary, desktop_env
-from wire import SEND, tag
+import wire as w
 
 
-SEND_PREFIX = tag(SEND).hex()
+SEND_PREFIX = w.tag(w.SEND).hex()
+SUPPORTED = frozenset(w.tag(method).hex().encode() for method in (
+    w.GET_STATE, w.GET_DIALOGS, w.GET_DIALOG_FILTERS, w.GET_PINNED_DIALOGS,
+    w.GET_PEER_DIALOGS, w.GET_USERS, w.GET_FULL_USER, w.GET_PEER_SETTINGS,
+    w.GET_CONTACTS, w.RESOLVE_USERNAME, w.SEARCH_CONTACTS, w.SEND,
+    w.GET_HISTORY, w.LOOKUP, w.LOOKUP_ANDROID, w.READ, w.DIFF, w.DIFF_ANDROID,
+))
 RPC_TIMEOUT = 2.1  # Leave time for the Unix bridge's 2.5 s deadline.
 
 
@@ -202,6 +208,9 @@ async def relay(connection, actor, reader, writer):
                 break
             if not line.startswith(prefix):
                 reply = 'ERR ACTOR'
+            elif line[len(prefix):len(prefix) + 8].lower() not in SUPPORTED:
+                # Unsupported Desktop calls can otherwise queue ahead of chat on a slow link.
+                reply = 'ERR REQUEST'
             else:
                 response = await connection.request(
                     'rpc', body=line[len(prefix):-1].decode('ascii'))
