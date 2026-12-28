@@ -1,11 +1,12 @@
-"""Offline two-account reference model. No untrusted callers or real accounts."""
+"""Persistent text and update history scoped to one pair."""
 import sqlite3
 import time
 import wire as w
 
 
 class Lab:
-    def __init__(self, path=':memory:', clock=time.time, *, welcome=False):
+    def __init__(self, path=':memory:', clock=time.time, *, welcome=False, pinned=False):
+        self.pinned = pinned
         self.clock = clock
         self.db = db = sqlite3.connect(path)
         db.row_factory = sqlite3.Row
@@ -99,12 +100,12 @@ class Lab:
         top = self.db.execute(
             'SELECT * FROM messages WHERE src=? OR dst=? ORDER BY mid DESC LIMIT 1',
             (actor, actor)).fetchone()
-        if not top:
+        if not top and not self.pinned:
             return w.vector() * 4
-        other = top['dst'] if top['src'] == actor else top['src']
+        other = 303 - actor
         account = self._account(actor)
         return w.dialogs(actor, other, top, account['seen'], self._account(other)['seen'],
-                         account['unread'])
+                         account['unread'], pinned=self.pinned)
 
     def _lookup(self, actor, ids):
         results = []
@@ -146,7 +147,7 @@ class Lab:
                 + w.vector() + w.users(actor) + state)
 
     def call(self, actor, request):
-        """Actor is injected by the local harness. There is no login or network layer."""
+        """The caller must choose the actor and database before invoking this method."""
         if actor not in w.PEOPLE:
             raise PermissionError('unknown fixture actor')
         r = w.Reader(request)
@@ -155,7 +156,7 @@ class Lab:
             self.db.execute('BEGIN IMMEDIATE' if op in (w.SEND, w.READ) else 'BEGIN')
             now = int(self.clock())
             if op in (w.GET_STATE, w.GET_PINNED_DIALOGS, w.GET_PEER_DIALOGS):
-                include = False
+                include = self.pinned
                 if op == w.GET_PEER_DIALOGS:
                     include = w.peer_dialogs(r, actor)
                 elif op == w.GET_PINNED_DIALOGS and r.i32() != 0:
@@ -168,8 +169,9 @@ class Lab:
                 data = self._dialogs(actor) if include else w.vector() * 4
                 return w.tag(w.PEER_DIALOGS) + w.ints(0) + data + state
             if op == w.GET_DIALOGS:
-                w.check_dialogs(r)
-                return w.tag(w.DIALOGS) + w.ints(0) + self._dialogs(actor)
+                exclude_pinned = w.check_dialogs(r)
+                data = w.vector() * 4 if self.pinned and exclude_pinned else self._dialogs(actor)
+                return w.tag(w.DIALOGS) + w.ints(0) + data
             if op == w.GET_DIALOG_FILTERS:
                 r.finish()
                 return w.tag(w.DIALOG_FILTERS) + w.ints(0) + w.vector([w.tag(w.DEFAULT_FILTER)])

@@ -1,0 +1,199 @@
+import asyncio
+from contextlib import asynccontextmanager
+import json
+from pathlib import Path
+import secrets
+import ssl
+from tempfile import TemporaryDirectory
+import unittest
+
+from hub import Hub, initialize
+import wire as w
+
+
+STATE = w.tag(w.GET_STATE)
+PINNED = w.tag(w.GET_PINNED_DIALOGS) + w.ints(0)
+CONTACTS = w.tag(w.GET_CONTACTS) + w.long(0)
+
+
+def send(actor, text, rid=11):
+    return (w.tag(w.SEND) + w.ints(128) + w.input_peer(actor, 303 - actor)
+            + w.string(text) + w.long(rid))
+
+
+def history(actor):
+    return (w.tag(w.GET_HISTORY) + w.input_peer(actor, 303 - actor)
+            + w.ints(0, 0, 0, 30, 0, 0) + w.long(0))
+
+
+def sync(pts):
+    return w.tag(w.DIFF) + w.ints(0, pts, 0, -1)
+
+
+class HubTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'state'
+        initialize(self.root)
+        self.context = ssl.create_default_context(cafile=self.root / 'server.pem')
+        await self.start()
+        self.addAsyncCleanup(self.stop)
+
+    async def start(self):
+        self.hub = Hub(self.root)
+        self.server = await self.hub.start(0)
+        host, self.port = self.server.sockets[0].getsockname()
+        self.assertEqual(host, '127.0.0.1')
+
+    async def stop(self):
+        self.server.close()
+        self.hub.disconnect()
+        await self.server.wait_closed()
+
+    @asynccontextmanager
+    async def connect(self, context=None):
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(
+            '127.0.0.1', self.port, ssl=context or self.context,
+            server_hostname='127.0.0.1', limit=4 * 1024 * 1024), 10)
+        try:
+            self.assertEqual(writer.get_extra_info('ssl_object').version(), 'TLSv1.3')
+
+            async def call(op, **fields):
+                writer.write(json.dumps(dict(op=op, **fields)).encode() + b'\n')
+                await asyncio.wait_for(writer.drain(), 5)
+                line = await asyncio.wait_for(reader.readline(), 15)
+                self.assertTrue(line.endswith(b'\n'))
+                return json.loads(line)
+
+            yield call
+        finally:
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), 5)
+
+    async def register(self, call, invite, name, password=None):
+        result = await call('register', invite=invite, username=name,
+                            password=password or secrets.token_urlsafe(24))
+        self.assertEqual(set(result), {'token'})
+        return result['token']
+
+    async def rpc(self, call, token, body):
+        result = await call('rpc', token=token, body=body.hex())
+        self.assertEqual(set(result), {'reply'})
+        self.assertTrue(result['reply'].startswith('OK '))
+        return bytes.fromhex(result['reply'][3:])
+
+    async def test_untrusted_certificate(self):
+        other = self.root.parent / 'unrelated'
+        initialize(other)
+        wrong = ssl.create_default_context(cafile=other / 'server.pem')
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+
+        def handshake_error(loop, context):
+            if (context.get('message') == 'Error on transport creation for incoming connection'
+                    and isinstance(context.get('exception'), ConnectionResetError)):
+                return
+            if previous:
+                previous(loop, context)
+            else:
+                loop.default_exception_handler(context)
+
+        loop.set_exception_handler(handshake_error)
+        self.addCleanup(loop.set_exception_handler, previous)
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            async with self.connect(wrong):
+                self.fail('Untrusted certificate accepted')
+        async with self.connect() as call:
+            self.assertEqual(await call('me', token='invalid'), {'error': 'denied'})
+
+    async def test_fields_identity_and_waiting(self):
+        a, b = self.hub.accounts.new_pair()
+        async with self.connect() as call:
+            first = await self.register(call, a, 'red_fox')
+            self.assertEqual(await call('me', token=first),
+                             {'actor': 101, 'username': 'red_fox', 'other': None})
+            self.assertEqual(await call('rpc', token=first, body=STATE.hex()), {'error': 'waiting'})
+            denied = await call('register', invite=a, username='second',
+                                password=secrets.token_urlsafe(24))
+            self.assertEqual(denied.get('error'), 'denied')
+            await self.register(call, b, 'blue_jay')
+            for fields in ({'actor': '202'}, {'pair': '1'}, {'username': 'blue_jay'},
+                           {'actor': 202}, {'unexpected': []}):
+                result = await call('rpc', token=first, body=send(202, 'wrong').hex(), **fields)
+                self.assertEqual(result, {'error': 'format'})
+            self.assertEqual(await call('rpc', token=first), {'error': 'format'})
+            self.assertEqual(await call('me', token=first, body='unused'), {'error': 'format'})
+            self.assertEqual(await call('rpc', token=first, body=send(202, 'wrong').hex()),
+                             {'reply': 'ERR PEER'})
+            self.assertEqual(await call('rpc', token=first, body='202 ' + STATE.hex()),
+                             {'reply': 'ERR FORMAT'})
+            state = await self.rpc(call, first, STATE)
+            self.assertEqual(state[:8], w.tag(w.STATE) + w.ints(1))
+            pinned = await self.rpc(call, first, PINNED)
+            self.assertIn(w.tag(w.DIALOG) + w.ints(4) + w.peer(202) + w.ints(0), pinned)
+            self.assertIn(w.string('Blue Jay') + w.string('blue_jay'), pinned)
+
+    async def test_room_switch_retry_delivery_and_restart(self):
+        a, b = self.hub.accounts.new_pair()
+        c, d = self.hub.accounts.new_pair()
+        request = send(101, 'Only for Blue')
+        async with self.connect() as left, self.connect() as right:
+            red = await self.register(left, a, 'red_fox')
+            blue = await self.register(right, b, 'blue_jay')
+            green = await self.register(left, c, 'green_owl')
+            gold = await self.register(right, d, 'gold_bee')
+            ack = await self.rpc(left, red, request)
+            self.assertEqual(ack[:20], w.tag(w.SENT) + w.ints(2, 1, 2, 1))
+            self.assertEqual(await self.rpc(left, red, request), ack)
+            self.assertEqual((await self.rpc(left, green, history(101)))[8:12], w.ints(0))
+            await self.rpc(left, green, send(101, 'Only for Gold'))
+            for token, author, text, hidden in ((blue, 'red_fox', 'Only for Blue', 'Only for Gold'),
+                                                (gold, 'green_owl', 'Only for Gold', 'Only for Blue')):
+                contacts = await self.rpc(right, token, CONTACTS)
+                self.assertIn(w.string(author), contacts)
+                delta = await self.rpc(right, token, sync(1))
+                self.assertEqual(delta[12:16], w.ints(1))
+                self.assertIn(w.peer(101) + w.peer(101), delta)
+                self.assertIn(w.string(text), delta)
+                self.assertNotIn(w.string(hidden), delta)
+            resolve = w.tag(w.RESOLVE_USERNAME) + w.ints(0) + w.string('gold_bee')
+            self.assertEqual(await left('rpc', token=red, body=resolve.hex()), {'reply': 'ERR PEER'})
+            read = w.tag(w.READ) + w.input_peer(202, 101) + w.ints(1)
+            await self.rpc(right, blue, read)
+            self.assertIn(w.tag(w.OUTBOX) + w.peer(202), await self.rpc(left, red, sync(2)))
+            self.assertEqual((await self.rpc(left, green, sync(2)))[:4], w.tag(w.EMPTY))
+        await self.stop()
+        await self.start()
+        async with self.connect() as call:
+            self.assertEqual(await self.rpc(call, red, request), ack)
+            for token, text, hidden in ((blue, 'Only for Blue', 'Only for Gold'),
+                                        (gold, 'Only for Gold', 'Only for Blue')):
+                messages = await self.rpc(call, token, history(202))
+                self.assertEqual(messages[8:12], w.ints(1))
+                self.assertIn(w.string(text), messages)
+                self.assertNotIn(w.string(hidden), messages)
+
+    async def test_enforce_revocation_on_open_connections(self):
+        a, b = self.hub.accounts.new_pair()
+        password = secrets.token_urlsafe(24)
+        async with self.connect() as first, self.connect() as second:
+            one = await self.register(first, a, 'red_fox', password)
+            partner = await self.register(second, b, 'blue_jay')
+            login = dict(username='red_fox', password=password)
+            two = (await second('login', **login))['token']
+            await self.rpc(first, one, STATE)
+            await self.rpc(second, two, STATE)
+            self.assertEqual(await second('logout', token=one), {'ok': True})
+            self.assertEqual(await first('rpc', token=one, body=STATE.hex()), {'error': 'denied'})
+            three = (await first('login', **login))['token']
+            self.assertEqual(await first('logout_all', token=three), {'ok': True})
+            for token in (two, three):
+                self.assertEqual(await second('me', token=token), {'error': 'denied'})
+                result = await second('rpc', token=token, body=send(101, 'revoked').hex())
+                self.assertEqual(result, {'error': 'denied'})
+            self.assertEqual((await self.rpc(second, partner, history(202)))[8:12], w.ints(0))
+
+
+if __name__ == '__main__':
+    unittest.main()

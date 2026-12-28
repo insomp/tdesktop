@@ -1,4 +1,6 @@
-"""Narrow TL body codec for two synthetic accounts. No sockets or MTProto session."""
+"""TL bodies for a single direct conversation."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from struct import pack, unpack
 
@@ -59,6 +61,18 @@ VECTOR = 0x1CB5C415
 PEOPLE = {101: 'Ada', 202: 'Bo'}
 USERNAMES = {101: 'local_ada', 202: 'local_bo'}
 PEER_REFS = {(101, 202): 90000000001, (202, 101): 90000000002}
+_profiles = ContextVar('profiles', default=(PEOPLE, USERNAMES))
+
+
+@contextmanager
+def profiles(actor, username, other):
+    handles = {actor: username, 303 - actor: other}
+    names = {i: handle.replace('_', ' ').title() for i, handle in handles.items()}
+    previous = _profiles.set((names, handles))
+    try:
+        yield
+    finally:
+        _profiles.reset(previous)
 
 
 def tag(value):
@@ -94,10 +108,11 @@ def input_peer(actor, uid):
 
 
 def user(actor, uid):
+    names, handles = _profiles.get()
     flags = 0x40A if uid == actor else 0x180B
     ref = b'' if uid == actor else long(PEER_REFS[actor, uid])
     return (tag(0xB1B8CC83) + ints(flags, 0x10) + long(uid) + ref
-            + string(PEOPLE[uid]) + string(USERNAMES[uid]))
+            + string(names[uid]) + string(handles[uid]))
 
 
 def users(actor, ids=PEOPLE):
@@ -118,11 +133,12 @@ def state(pts, date, unread):
     return tag(STATE) + ints(pts, 0, date, 0, unread)
 
 
-def dialogs(actor, other, top, inbox, outbox, unread):
-    entry = (tag(DIALOG) + ints(0) + peer(other)
-             + ints(top['mid'], inbox, outbox, unread, 0, 0, 0)
+def dialogs(actor, other, top, inbox, outbox, unread, *, pinned=False):
+    entry = (tag(DIALOG) + ints(4 if pinned else 0) + peer(other)
+             + ints(top['mid'] if top else 0, inbox, outbox, unread, 0, 0, 0)
              + tag(NOTIFY_SETTINGS) + ints(0))
-    return vector([entry]) + vector([message(actor, top)]) + vector() + users(actor)
+    messages = vector([message(actor, top)]) if top else vector()
+    return vector([entry]) + messages + vector() + users(actor)
 
 
 class Reader:
@@ -201,6 +217,7 @@ def check_dialogs(reader):
     if not 1 <= reader.i32() <= 100 or reader.i64():
         raise ValueError('invalid dialog limit or hash')
     reader.finish()
+    return bool(flags & 1)
 
 
 def peer_dialogs(reader, actor):
@@ -214,6 +231,7 @@ def peer_dialogs(reader, actor):
 
 
 def directory(actor, op, reader):
+    names, handles = _profiles.get()
     if op == GET_USERS:
         ids = [reader.identity(actor, user=True) for _ in range(reader.count(100))]
         result = users(actor, ids)
@@ -237,7 +255,7 @@ def directory(actor, op, reader):
         name = reader.text().removeprefix('@').casefold()
         if flags & 1:
             reader.text()
-        uid = next((i for i in PEOPLE if USERNAMES[i] == name), None)
+        uid = next((i for i in handles if handles[i] == name), None)
         if uid is None:
             raise PermissionError('unknown fixture username')
         result = tag(RESOLVED_PEER) + peer(uid) + vector() + users(actor, [uid])
@@ -245,8 +263,8 @@ def directory(actor, op, reader):
         flags, q, limit = reader.u32(), reader.text().removeprefix('@').casefold(), reader.i32()
         if flags & ~3 or limit < 1:
             raise ValueError('invalid contact search')
-        ids = [uid for uid in PEOPLE if not flags and uid != actor
-               and (q in PEOPLE[uid].casefold() or q in USERNAMES[uid])][:limit]
+        ids = [uid for uid in handles if not flags and uid != actor
+               and (q in names[uid].casefold() or q in handles[uid])][:limit]
         result = tag(FOUND) + vector(peer(i) for i in ids) + vector() * 2 + users(actor, ids)
     else:
         raise ValueError(f'unsupported RPC 0x{op:08x}')

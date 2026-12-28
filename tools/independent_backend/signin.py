@@ -1,0 +1,264 @@
+"""Register or sign in to the paired Desktop test service."""
+import argparse
+import asyncio
+from contextlib import suppress
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import sys
+import tempfile
+
+from bridge import MAX_LINE
+from chat import check_binary, desktop_env
+
+
+class Rejected(Exception):
+    pass
+
+
+async def copy_stream(reader, writer):
+    try:
+        while chunk := await reader.read(65536):
+            writer.write(chunk)
+            await writer.drain()
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+
+class Connection:
+    def __init__(self, certificate, port=17443, *, ssh=None, windows_ssh=False):
+        if ssh and not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', ssh):
+            raise ValueError('Use a configured OpenSSH host alias.')
+        if not 1 <= port <= 65535:
+            raise ValueError('Invalid port.')
+        self.port = port
+        self.ssh = ssh
+        self._executable = 'ssh.exe' if windows_ssh else 'ssh'
+        self._process = None
+        self._pipes = []
+        self.context = ssl.create_default_context(cafile=str(certificate))
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_3
+        self._reader = self._writer = None
+        self._lock = asyncio.Lock()
+        self._token = None
+        self.revoked = asyncio.Event()
+
+    async def close(self):
+        if self._writer is not None:
+            writer = self._writer
+            self._reader = self._writer = None
+            writer.close()
+            with suppress(OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), 0.5)
+        for task in self._pipes:
+            task.cancel()
+        await asyncio.gather(*self._pipes, return_exceptions=True)
+        self._pipes.clear()
+        if self._process:
+            process, self._process = self._process, None
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 1)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+
+    async def _open(self):
+        options = dict(ssl=self.context, server_hostname='localhost', limit=4 * 1024 * 1024 + 256)
+        if not self.ssh:
+            return await asyncio.open_connection('127.0.0.1', self.port, **options)
+        self._process = await asyncio.create_subprocess_exec(
+            self._executable, '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+            '-o', 'StrictHostKeyChecking=yes', '-W', f'127.0.0.1:{self.port}', self.ssh,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        client, peer = socket.socketpair()
+        try:
+            reader, writer = await asyncio.open_connection(sock=peer)
+            self._pipes = [
+                asyncio.create_task(copy_stream(reader, self._process.stdin)),
+                asyncio.create_task(copy_stream(self._process.stdout, writer)),
+            ]
+            return await asyncio.open_connection(sock=client, **options)
+        except BaseException:
+            client.close()
+            peer.close()
+            raise
+
+    async def _exchange(self, request):
+        if self._reader is None or self._reader.at_eof():
+            await self.close()
+            self._reader, self._writer = await self._open()
+        self._writer.write(json.dumps(request, separators=(',', ':')).encode() + b'\n')
+        await self._writer.drain()
+        line = await self._reader.readline()
+        if not line.endswith(b'\n'):
+            raise ConnectionError('Incomplete server reply.')
+        response = json.loads(line)
+        if not isinstance(response, dict):
+            raise ConnectionError('Unexpected server reply.')
+        return response
+
+    async def request(self, op, **fields):
+        async with self._lock:
+            if op not in ('login', 'register'):
+                if not self._token:
+                    raise Rejected('Sign in first.')
+                fields['token'] = self._token
+            try:
+                response = await asyncio.wait_for(
+                    self._exchange(dict(op=op, **fields)), 1.9 if op == 'rpc' else 20)
+            except (OSError, ValueError, asyncio.TimeoutError, asyncio.CancelledError):
+                await self.close()
+                raise
+            if response.get('error') == 'denied':
+                if self._token:
+                    self.revoked.set()
+                    self._token = None
+                    raise Rejected('Session ended. Sign in again.')
+                raise Rejected('Sign-in rejected. Check your details or try again later.')
+            if 'error' in response:
+                raise ConnectionError('Service could not complete the request.')
+            if op in ('login', 'register'):
+                self.revoked.clear()
+                self._token = response['token']
+                return {}
+            if op in ('logout', 'logout_all'):
+                self._token = None
+                self.revoked.set()
+            return response
+
+    async def finish(self):
+        if self._token:
+            try:
+                await self.request('logout')
+            except (OSError, Rejected, asyncio.TimeoutError, ValueError):
+                print('Could not confirm sign-out. Use logout-all after reconnecting.',
+                      file=sys.stderr)
+                self._token = None
+        await self.close()
+
+
+async def relay(connection, actor, reader, writer):
+    prefix = f'{actor} '.encode()
+    try:
+        while line := await reader.readline():
+            if not line.endswith(b'\n') or len(line) > MAX_LINE:
+                break
+            if not line.startswith(prefix):
+                reply = 'ERR ACTOR'
+            else:
+                response = await connection.request(
+                    'rpc', body=line[len(prefix):-1].decode('ascii'))
+                reply = response['reply']
+            writer.write(reply.encode('ascii') + b'\n')
+            await writer.drain()
+    except (OSError, asyncio.TimeoutError, Rejected, ValueError):
+        pass
+    finally:
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()
+
+
+async def open_desktop(connection, binary):
+    check_binary(binary)
+    profile = await connection.request('me')
+    if not profile['other']:
+        print('Waiting for the second invitation to be accepted. Press Ctrl+C to leave.',
+              flush=True)
+        while not profile['other']:
+            await asyncio.sleep(2)
+            profile = await connection.request('me')
+    actor = profile['actor']
+    label = 'Ada' if actor == 101 else 'Bo'
+    print(f'Signed in as @{profile["username"]} in the {label} window. '
+          f'Your contact is @{profile["other"]}.', flush=True)
+    with tempfile.TemporaryDirectory(prefix='td-pair-') as folder:
+        endpoint = Path(folder) / 'chat.sock'
+        server = await asyncio.start_unix_server(
+            lambda r, w: relay(connection, actor, r, w), path=endpoint, limit=MAX_LINE)
+        endpoint.chmod(0o600)
+        async with server:
+            env = desktop_env(actor, endpoint=endpoint)
+            env['TMPDIR'] = folder
+            child = await asyncio.create_subprocess_exec(str(binary), env=env)
+            closed = asyncio.create_task(child.wait())
+            revoked = asyncio.create_task(connection.revoked.wait())
+            try:
+                await asyncio.wait([closed, revoked], return_when=asyncio.FIRST_COMPLETED)
+                if revoked.done():
+                    raise Rejected('Session ended. Sign in again.')
+                if closed.result():
+                    raise RuntimeError(f'Desktop exited with status {closed.result()}')
+            finally:
+                revoked.cancel()
+                if child.returncode is None:
+                    with suppress(ProcessLookupError):
+                        child.terminate()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(closed), 4)
+                    except asyncio.TimeoutError:
+                        child.kill()
+                        await closed
+
+
+async def launch(args):
+    if args.action != 'logout-all':
+        check_binary(args.desktop.resolve())
+    connection = Connection(args.cert, args.port, ssh=args.ssh, windows_ssh=args.windows_ssh)
+    try:
+        username = input('Username (4–24 lowercase letters, digits or underscores) > ').strip()
+        if args.action == 'register':
+            invite = getpass.getpass('One-time invitation > ').strip()
+            password = getpass.getpass('New test passphrase (15–128 characters) > ')
+            if password != getpass.getpass('Confirm passphrase > '):
+                raise ValueError('Passphrases did not match.')
+            await connection.request('register', invite=invite, username=username, password=password)
+            del invite, password
+        else:
+            await connection.request('login', username=username,
+                                     password=getpass.getpass('Test passphrase > '))
+        if args.action == 'logout-all':
+            await connection.request('logout_all')
+            print('All sessions for this account have been revoked.')
+        else:
+            await open_desktop(connection, args.desktop.resolve())
+    finally:
+        await connection.finish()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('register', 'login', 'logout-all'))
+    parser.add_argument('--cert', required=True, type=Path)
+    parser.add_argument('--port', type=int, default=17443)
+    parser.add_argument('--desktop', type=Path)
+    parser.add_argument('--ssh', help='use an existing OpenSSH alias for the server')
+    parser.add_argument('--windows-ssh', action='store_true',
+                        help='use the Windows OpenSSH client from WSL')
+    args = parser.parse_args()
+    if args.action != 'logout-all' and not args.desktop:
+        parser.error('specify --desktop with the local-only build')
+    if args.windows_ssh and not args.ssh:
+        parser.error('--windows-ssh requires --ssh')
+    if not sys.stdin.isatty():
+        parser.error('sign in from a terminal')
+    os.umask(0o077)
+    try:
+        asyncio.run(launch(args))
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(130, 'Stopped.\n')
+    except (OSError, Rejected, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
+        parser.exit(1, f'Could not complete the session. {exc or "Connection timed out."}\n')
+
+
+if __name__ == '__main__':
+    main()

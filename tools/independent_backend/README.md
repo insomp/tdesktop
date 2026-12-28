@@ -1,4 +1,6 @@
-# Chat in Telegram Desktop with a private test backend
+# Offline two-account fixture
+
+For registration, sign-in, isolated histories, TLS and session revocation, use the [account service](ACCOUNTS.md). The instructions below cover the original unauthenticated fixture and the Desktop binary shared by both modes.
 
 Use the **local build** to open two copies of the real Desktop UI. Ada (101) and Bo (202) share one conversation. Click the other person's name, type a short plain-text message and press Enter. The other window checks for changes every half second. Open the conversation there to send a read receipt, then reply.
 

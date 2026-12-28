@@ -26,6 +26,14 @@ def check_binary(binary):
                 raise ValueError('Choose a Desktop build made with -DTDESKTOP_LOCAL_LAB=ON.')
 
 
+def desktop_env(actor, database=None, endpoint=None):
+    return dict(os.environ, TDESKTOP_LAB_ACTOR=str(actor),
+                TDESKTOP_LAB_DB='' if endpoint else str(database),
+                TDESKTOP_LAB_SOCKET=str(endpoint) if endpoint else '',
+                TDESKTOP_LAB_PYTHON=str(Path(sys.executable).absolute()),
+                TDESKTOP_LAB_BRIDGE=str(HERE / 'bridge.py'))
+
+
 def run(binary, database, actors, endpoint=None):
     check_binary(binary)
     if endpoint is None:
@@ -39,11 +47,7 @@ def run(binary, database, actors, endpoint=None):
     children = {}
     try:
         for actor in actors:
-            env = dict(os.environ, TDESKTOP_LAB_ACTOR=actor,
-                       TDESKTOP_LAB_DB='' if endpoint else str(database),
-                       TDESKTOP_LAB_SOCKET=str(endpoint) if endpoint else '',
-                       TDESKTOP_LAB_PYTHON=str(Path(sys.executable).absolute()),
-                       TDESKTOP_LAB_BRIDGE=str(HERE / 'bridge.py'))
+            env = desktop_env(actor, database, endpoint)
             print(f'Starting {ACTORS[actor]} with {endpoint or database}', flush=True)
             children[actor] = subprocess.Popen([str(binary)], env=env)
         while children:
