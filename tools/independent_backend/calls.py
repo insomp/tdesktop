@@ -256,12 +256,12 @@ class Calls:
     def _group(self, space, member=None):
         try:
             with self.accounts._db() as db:
-                db.execute('PRAGMA busy_timeout=100')
+                db.execute("SET LOCAL lock_timeout = '100ms'")
                 rows = db.execute("""
                     SELECT s.title,s.kind,m.username
                     FROM spaces s JOIN space_members m ON m.space=s.id
-                    WHERE s.id=? AND (? IS NULL OR EXISTS (
-                        SELECT 1 FROM space_members WHERE space=s.id AND username=?))
+                    WHERE s.id=%s AND (%s::text IS NULL OR EXISTS (
+                        SELECT 1 FROM space_members WHERE space=s.id AND username=%s))
                     LIMIT 7
                 """, (space, member, member)).fetchall()
         except (AccountError, OSError):
@@ -320,6 +320,10 @@ class Calls:
                 return True
         except AccountError:
             pass
+        except OSError:
+            device.stop('unavailable')
+            self._remove(device)
+            return False
         device.stop('denied')
         self._remove(device)
         return False
@@ -459,6 +463,9 @@ class Calls:
             user = self.accounts.resolve(token)
         except AccountError:
             await _write(writer, _encode('error', reason='denied'))
+            return
+        except OSError:
+            await _write(writer, _encode('error', reason='unavailable'))
             return
         if not user.other:
             await _write(writer, _encode('error', reason='unavailable'))

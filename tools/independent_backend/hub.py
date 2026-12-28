@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import signal
 import socket
-import sqlite3
+import psycopg
 import ssl
 import stat
 import subprocess
@@ -19,7 +19,8 @@ import time
 from accounts import Accounts, AccountError
 from bridge import MAX_LINE, dispatch
 from calls import Calls
-from service import Lab
+from database import MARKER, create_schema, transaction
+from rooms import Room
 from spaces import Spaces
 from wire import READ, SEND, profiles, tag
 
@@ -60,7 +61,7 @@ def private_directory(root):
         raise ValueError('Choose a private directory owned by this user with mode 0700.')
 
 
-def initialize(root):
+def initialize(root, populate=None):
     private_directory(root)
     cert, key = root / 'server.pem', root / 'server.key'
     if any(root.iterdir()):
@@ -75,19 +76,20 @@ def initialize(root):
         '-out', str(cert), '-keyout', str(key),
     ], check=True, stderr=subprocess.PIPE)
     key.chmod(0o600)
-    Accounts(root / 'accounts.sqlite3')
+    create_schema(root, populate)
 
 
 class Hub:
     def __init__(self, root):
         private_directory(root)
-        if not (root / 'accounts.sqlite3').is_file():
+        if not (root / MARKER).is_file():
             raise ValueError('Missing account database. Restore the complete service state.')
-        self.accounts = Accounts(root / 'accounts.sqlite3')
+        with transaction(root) as db:
+            db.execute('SELECT 1 FROM users, messages, accounts, events, space_bookmarks LIMIT 0')
+        self.root = root
+        self.accounts = Accounts(root)
         self.spaces = Spaces(self.accounts)
         self.calls = Calls(self.accounts, self._activity)
-        self.rooms = root / 'rooms'
-        private_directory(self.rooms)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(root / 'server.pem', root / 'server.key')
@@ -173,8 +175,8 @@ class Hub:
         if op == 'health':
             try:
                 with self.accounts._db() as db:
-                    db.execute('SELECT 1 FROM users, space_bookmarks LIMIT 0')
-            except AccountError:
+                    db.execute('SELECT 1 FROM users, messages, events, accounts, space_bookmarks LIMIT 0')
+            except (AccountError, OSError, ValueError):
                 return {'ready': False}
             return {'ready': True, **FEATURES}
         if op in ('register', 'login'):
@@ -207,8 +209,7 @@ class Hub:
         if user.pair not in room:
             while room:
                 room.popitem()[1].close()
-            path = self.rooms / f'{user.pair}.sqlite3'
-            room[user.pair] = Lab(path, pinned=True, sends_per_minute=60, encrypted=True)
+            room[user.pair] = Room(self.root, user.pair)
         with profiles(user.actor, user.username, user.other):
             reply = dispatch(room[user.pair], str(user.actor).encode() + b' ' + body + b'\n',
                              selected=user.actor)
@@ -258,7 +259,7 @@ class Hub:
                     answer = {'error': 'denied'}
                 except (ValueError, RecursionError):
                     answer = {'error': 'format'}
-                except (sqlite3.Error, OSError):
+                except (psycopg.Error, OSError):
                     answer = {'error': 'unavailable'}
                 finally:
                     # Do not retain credentials or uploads while a connection is idle.
@@ -320,7 +321,7 @@ def closing_fd(root):
 
 @contextmanager
 def state_lock(root, *, snapshot=False):
-    fd = os.open(root / 'accounts.sqlite3', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(root / MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
@@ -343,7 +344,7 @@ def ensure_running(root, port, idle):
         fcntl.flock(fd, fcntl.LOCK_EX)
         if not any(root.iterdir()):
             initialize(root)
-        if not (root / 'accounts.sqlite3').is_file():
+        if not (root / MARKER).is_file():
             raise ValueError('Missing account database. Restore the complete service state.')
         context = ssl.create_default_context(cafile=str(root / 'server.pem'))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -397,18 +398,20 @@ def main():
         elif args.action == 'ensure':
             ensure_running(root, args.port, args.idle if args.idle is not None else 1800)
         elif args.action == 'invite':
-            if not (root / 'accounts.sqlite3').is_file():
+            if not (root / MARKER).is_file():
                 parser.error('initialize the server first')
             with state_lock(root):
-                for invite in Accounts(root / 'accounts.sqlite3').new_pair():
+                for invite in Accounts(root).new_pair():
                     print(invite)
         else:
             with state_lock(root):
                 hub = Hub(root)
-                with closing_fd(hub.rooms) as fd:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (root / 'listener.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     asyncio.run(serve(hub, args.port, args.idle or 0))
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, sqlite3.Error) as error:
+    except psycopg.Error:
+        parser.exit(1, 'PostgreSQL unavailable or schema missing. Check server configuration.\n')
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Could not run the service. {error}\n')
 
 

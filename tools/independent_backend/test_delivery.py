@@ -1,12 +1,12 @@
-"""Exercise delivery through the authenticated TLS client and a real SQLite room."""
+"""Exercise encrypted delivery through the authenticated client and PostgreSQL."""
 import asyncio
-from pathlib import Path
 import secrets
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from hub import Hub, initialize
+from hub import Hub
+from pg_test import new_state
+import secure_direct
 from signin import Connection
 from test_hub import history, send, sync
 import wire as w
@@ -17,12 +17,12 @@ class DropReplyHub(Hub):
         super().__init__(root)
         self.drop_next = False
         self.dropped = None
-        self.calls = []
+        self.packets = []
 
     async def request(self, data, room):
         body = data.get('body')
         if body is not None:
-            self.calls.append(body)
+            self.packets.append(body)
         answer = await super().request(data, room)
         if body is not None and self.drop_next:
             self.drop_next = False
@@ -33,10 +33,7 @@ class DropReplyHub(Hub):
 
 class DeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
-        initialize(self.root)
+        self.root = new_state(self)
         await self.start(0)
         self.addAsyncCleanup(self.stop)
         cert = self.root / 'server.pem'
@@ -47,6 +44,8 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(client.finish)
             await client.request('register', invite=invite, username=name,
                                  password=secrets.token_urlsafe(24))
+        for client, actor in ((self.sender, 101), (self.reader, 202)):
+            self.assertEqual((await client.request('me'))['actor'], actor)
 
     async def start(self, port):
         self.hub = DropReplyHub(self.root)
@@ -65,7 +64,10 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         await self.start(self.port)
 
     async def rpc(self, client, body):
-        reply = (await client.request('rpc', body=body.hex()))['reply']
+        actor = 101 if client is self.sender else 202
+        packet = secure_direct.outgoing(body.hex(), actor, client.keys)
+        result = await client.request('rpc', body=packet)
+        reply = secure_direct.incoming(result['reply'], actor, client.keys)
         self.assertTrue(reply.startswith('OK '), reply)
         return bytes.fromhex(reply[3:])
 
@@ -75,7 +77,9 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         body = send(101, 'One message', rid=1234567890123)
         ack = await self.rpc(self.sender, body)
         self.assertEqual(ack[:20], w.tag(w.SENT) + w.ints(2, 1, 2, 1))
-        self.assertEqual(self.hub.calls, [body.hex(), body.hex()])
+        packet = secure_direct.outgoing(body.hex(), 101, self.sender.keys)
+        self.assertNotEqual(packet, body.hex())
+        self.assertEqual(self.hub.packets, [packet, packet])
         self.assertEqual(self.hub.dropped, {'reply': 'OK ' + ack.hex()})
         messages = await self.rpc(self.reader, history(202))
         self.assertEqual(messages[:12], w.tag(w.HISTORY) + w.tag(w.VECTOR) + w.ints(1))
@@ -108,7 +112,7 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.rpc(self.reader, w.tag(w.GET_STATE)))[-4:], w.ints(0))
 
     async def test_no_retry_on_rejection_or_other_method(self):
-        wrong = send(202, 'Wrong peer').hex()
+        wrong = secure_direct.outgoing(send(202, 'Wrong peer').hex(), 202, self.reader.keys)
         result = await self.sender.request('rpc', body=wrong)
         self.assertEqual(result, {'reply': 'ERR PEER'})
         with self.assertRaises(ConnectionError):
@@ -117,16 +121,17 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         state = w.tag(w.GET_STATE).hex()
         with self.assertRaises(ConnectionError):
             await self.sender.request('rpc', body=state)
-        self.assertEqual(self.hub.calls, [wrong, wrong, state])
+        self.assertEqual(self.hub.packets, [wrong, wrong, state])
 
     async def test_stalled_attempts_share_one_deadline(self):
         async def stall(request):
             await asyncio.Future()
 
+        packet = secure_direct.outgoing(send(101, 'Stalled').hex(), 101, self.sender.keys)
         with patch.object(self.sender, '_exchange', side_effect=stall) as exchange:
             start = asyncio.get_running_loop().time()
             with self.assertRaises(asyncio.TimeoutError):
-                await self.sender.request('rpc', body=send(101, 'Stalled').hex())
+                await self.sender.request('rpc', body=packet)
             self.assertLess(asyncio.get_running_loop().time() - start, 2.5)
             self.assertEqual(exchange.await_count, 2)
         self.assertEqual((await self.sender.request('me'))['actor'], 101)

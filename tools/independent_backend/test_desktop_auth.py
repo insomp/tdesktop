@@ -1,15 +1,15 @@
 import asyncio
-from contextlib import closing
+from pg_test import new_state
 import json
 from pathlib import Path
 import secrets
-import sqlite3
+import secure_direct
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from desktop import Controller, check_login_build, run_window
-from hub import Hub, initialize
+from hub import Hub
 from signin import Connection
 import wire as w
 
@@ -33,8 +33,7 @@ class NativeSignInTest(unittest.IsolatedAsyncioTestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
-        self.root = self.folder / 'hub'
-        initialize(self.root)
+        self.root = new_state(self)
         self.hub = Hub(self.root)
         self.server = await self.hub.start(0)
         self.addAsyncCleanup(self.stop)
@@ -67,7 +66,7 @@ class NativeSignInTest(unittest.IsolatedAsyncioTestCase):
         return data
 
     def sessions(self):
-        with closing(sqlite3.connect(self.root / 'accounts.sqlite3')) as db:
+        with self.hub.accounts._db() as db:
             return db.execute('SELECT count(*) FROM sessions').fetchone()[0]
 
     async def pair(self):
@@ -131,7 +130,8 @@ class NativeSignInTest(unittest.IsolatedAsyncioTestCase):
         await self.pair()
         async def send(n):
             body = w.tag(w.SEND) + w.ints(0) + w.input_peer(101, 202) + w.string('Rate') + w.long(n)
-            return (await self.one.connection.request('rpc', body=body.hex()))['reply']
+            encoded = secure_direct.outgoing(body.hex(), 101, self.one.connection.keys)
+            return (await self.one.connection.request('rpc', body=encoded))['reply']
         first = await send(1)
         self.assertTrue(first.startswith('OK '))
         for n in range(2, 61):

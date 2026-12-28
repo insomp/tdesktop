@@ -460,6 +460,12 @@ async def run_window(binary, controller, folder):
     env.update(TDESKTOP_LAB_LOGIN=str(controller.login), TMPDIR=str(folder))
     if controller.connection._executable == 'ssh.exe':
         script = Path(__file__).with_name('windows_camera.ps1').resolve(strict=True)
+        # A minimal WSL distribution may have the audio socket but no client libraries.
+        # Prefer the system install. The private preview can supply the missing libraries.
+        runtime = script.parent.parent / 'runtime' / 'lib'
+        if (runtime / 'libpulse.so.0').is_file():
+            paths = [env.get('LD_LIBRARY_PATH'), str(runtime)]
+            env['LD_LIBRARY_PATH'] = os.pathsep.join(path for path in paths if path)
         convert = await asyncio.create_subprocess_exec(
             'wslpath', '-w', str(script), stdout=asyncio.subprocess.PIPE)
         path, _ = await convert.communicate()

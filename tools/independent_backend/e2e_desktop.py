@@ -1,18 +1,21 @@
-"""Exercise native Desktop registration, delivery, recovery and logout on a private Xvfb."""
+"""Exercise encrypted Desktop with disposable PostgreSQL data on a private Xvfb."""
 import argparse
 import asyncio
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import os
 import secrets
-import sqlite3
+from struct import pack
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 from desktop import check_login_build
 from accounts import AccountError
+from client_keys import ClientKeys
+from database import drop_schema, schema_name, transaction
 from hub import Hub, initialize
 import wire as w
 
@@ -99,7 +102,8 @@ async def until(get, label, seconds=18):
 
 
 async def click(window, x, y):
-    xdo('windowfocus', window, 'mousemove', '--window', window, x, y, 'click', 1)
+    xdo('windowraise', window, 'windowfocus', window,
+        'mousemove', '--window', window, x, y, 'click', 1)
     await asyncio.sleep(.13)
 
 
@@ -112,18 +116,19 @@ async def form(window, distance, text=None):
         await asyncio.sleep(.12)
 
 
-def rows(path, query):
-    if not path.exists():
-        return []
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-        return db.execute(query).fetchall()
+def photo_fixture():
+    """A small synthetic two-tone PNG for the native image picker."""
+    def chunk(name, data):
+        return pack('>I', len(data)) + name + data + pack('>I', zlib.crc32(name + data))
+
+    row = bytes([0]) + bytes([50, 120, 220]) * 160 + bytes([65, 210, 160]) * 160
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', pack('>IIBBBBB', 320, 240, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(row * 240)) + chunk(b'IEND', b''))
 
 
 class Scenario:
     def __init__(self, root, binary, screenshots):
         self.root, self.binary, self.screenshots = root, binary, screenshots
-        self.accounts = root / 'accounts.sqlite3'
-        self.room = root / 'rooms/1.sqlite3'
         self.processes = []
         self.names = ('maya_lab', 'noah_lab')
         self.passphrases = (secrets.token_hex(14), secrets.token_hex(14))
@@ -136,14 +141,30 @@ class Scenario:
                 subprocess.run(['xwd', '-silent', *target], stdout=output, check=True, timeout=8)
 
     def sessions(self):
-        return rows(self.accounts, 'SELECT count(*) FROM sessions')[0][0]
+        return self.rows('SELECT count(*) FROM sessions')[0][0]
+
+    @asynccontextmanager
+    async def serving(self, port=0):
+        async with await self.hub.start(port) as server:
+            try:
+                yield server
+            finally:
+                # A failed UI step can leave open TLS clients. Disconnect them
+                # before asyncio waits for all transports at server shutdown.
+                self.hub.disconnect()
+
+    def rows(self, query, params=()):
+        with transaction(self.root) as db:
+            return db.execute(query, params).fetchall()
 
     async def launch(self):
+        # The Desktop controller receives no libpq settings or credentials.
+        env = {k: v for k, v in os.environ.items() if not k.startswith('PG')}
+        env.update(QT_QPA_PLATFORM='xcb', QT_QPA_PLATFORMTHEME='')
         proc = await asyncio.create_subprocess_exec(
             sys.executable, '-B', str(Path(__file__).resolve().with_name('desktop.py')),
             '--desktop', str(self.binary), '--cert', str(self.root / 'server.pem'),
-            '--port', str(self.port), stdout=subprocess.DEVNULL,
-            env=dict(os.environ, QT_QPA_PLATFORM='xcb', QT_QPA_PLATFORMTHEME=''))
+            '--port', str(self.port), stdout=subprocess.DEVNULL, env=env)
         self.processes.append(proc)
         window = await until(lambda: find('^Desktop Chat$'), 'native sign-in form')
         await asyncio.sleep(.3)
@@ -198,26 +219,145 @@ class Scenario:
         await click(window, 480, 848)
         xdo('type', '--clearmodifiers', '--delay', 24, '--file', '-', content=body.encode())
         xdo('key', 'Return')
-        await until(lambda: rows(self.room, 'SELECT body FROM messages ORDER BY mid')[-1:]
-                    == [(body,)], 'message persistence')
+        saved = await until(lambda: self.rows(
+            'SELECT src,dst,body,rid FROM messages WHERE pair=1 AND mid=%s', (mid,)),
+            'encrypted message persistence')
+        src, dst, stored, rid = saved[0]
+        assert body not in stored and {src, dst} == {101, 202}
+        # Check the recipient can authenticate and decrypt exactly what was typed.
+        index = int(dst == 202)
+        name, sender = self.names[index], self.names[1 - index]
+        keys = ClientKeys(f'loopback:{self.port}', name, self.passphrases[index],
+                          self.hub.accounts.identity(name))
+        keys.pin(sender, self.hub.accounts.identity(sender))
+        clear = w.Reader(keys.open('direct', w.envelope(stored), sender))
+        assert clear.text(24) == name and clear.u32() == w.SEND
+        assert w.decode_send(clear, src)[1:] == (dst, body, rid)
         await asyncio.sleep(.6)
-        assert rows(self.room, 'SELECT count(*) FROM messages') == [(mid,)]
+        assert self.rows('SELECT count(*) FROM messages WHERE pair=1') == [(mid,)]
 
     def receipts(self):
-        return rows(self.room, 'SELECT uid,seen,unread FROM accounts ORDER BY uid')
+        return self.rows('SELECT uid,seen,unread FROM accounts WHERE pair=1 ORDER BY uid')
 
     async def read(self, window, uid, mid):
         xdo('windowfocus', window)
-        await until(lambda: rows(self.room, f'SELECT seen,unread FROM accounts WHERE uid={uid}')
+        await until(lambda: self.rows(
+            'SELECT seen,unread FROM accounts WHERE pair=1 AND uid=%s', (uid,))
                     == [(mid, 0)], 'read receipt')
 
     async def quit(self, proc, window):
         xdo('windowfocus', window, 'key', 'ctrl+q')
         assert await asyncio.wait_for(proc.wait(), 12) == 0
 
+    async def dialog(self, title):
+        window = await until(lambda: find('^' + title + '$'), title)
+        xdo('windowraise', window, 'windowfocus', window)
+        await asyncio.sleep(.3)
+        return window
+
+    async def ring(self, owner, space=0):
+        # Decline before joining so automated tests never open a real capture device.
+        await until(lambda: set(self.hub.calls.devices) == set(self.names), 'call listeners')
+        if space:
+            await click(owner, size(owner)[0] - 295, 33)
+        else:
+            xdo('windowfocus', owner, 'key', 'ctrl+shift+k')
+        caller = await self.dialog('Calls .*@' + self.names[0])
+        width, height = size(caller)
+        await click(caller, width * (1 if space else 3) // 4, height - 46)
+        incoming = await self.dialog('Calls .*@' + self.names[1])
+        call = self.hub.calls.active[self.names[0]]
+        assert call.space == space and call.video == (not space) and self.names[1] in call.ringing
+        self.capture('incoming-group' if space else 'incoming-video', incoming)
+        width, height = size(incoming)
+        await click(incoming, width - 86, height - 46)
+        await until(lambda: not self.hub.calls.active, 'declined call')
+        for window in (caller, incoming):
+            xdo('windowfocus', window, 'key', 'Escape')
+        print('PASS native invitation and decline for',
+              'group voice' if space else 'direct video', flush=True)
+
+    async def conversation(self, first, second, kind):
+        channel = kind == 'channel'
+        title = 'Native QA ' + kind
+        windows = []
+        for i, main in enumerate((first, second)):
+            xdo('windowfocus', main, 'key', 'ctrl+shift+g')
+            window = await self.dialog('Groups and channels .*@' + self.names[i])
+            xdo('windowmove', window, 20 + 990 * i, 100)
+            windows.append(window)
+        owner, peer = windows
+        await click(owner, 53, size(owner)[1] - 31)
+        xdo('key', 'Down', *(['Down'] if channel else []), 'Return')
+        await self.dialog('New ' + kind)
+        xdo('type', title)
+        xdo('key', 'Return')
+        created = await until(lambda: self.rows(
+            'SELECT id FROM spaces WHERE title=%s AND kind=%s', (title, kind)), kind + ' creation')
+        space = created[0][0]
+        await asyncio.sleep(.6)
+        self.capture(kind + '-created', owner)
+        await click(owner, size(owner)[0] - 219, 33)
+        invitation = await self.dialog('Invite to ' + title)
+        width, height = size(invitation)
+        await click(invitation, width - 145, height - 29)
+        await click(invitation, width - 50, height - 29)
+        await click(peer, 174, size(peer)[1] - 31)
+        await self.dialog('Join with code')
+        xdo('key', 'ctrl+v', 'Return')
+        await until(lambda: self.rows(
+            'SELECT username FROM space_members WHERE space=%s ORDER BY username', (space,))
+            == [(name,) for name in self.names], kind + ' join with clipboard code')
+        await asyncio.sleep(.7)
+        if channel:
+            image = self.root.parent / 'colors.png'
+            image.write_bytes(photo_fixture())
+            await click(owner, 310, size(owner)[1] - 39)
+            await self.dialog('Choose a photo')
+            xdo('key', 'ctrl+l')
+            xdo('type', '--file', '-', content=os.fsencode(image))
+            xdo('key', 'Return')
+            await self.dialog('Photo preview')
+            xdo('key', 'Return')
+            await asyncio.sleep(.4)
+        for index, window in enumerate([owner] if channel else windows):
+            await click(window, 510, size(window)[1] - 42)
+            text = kind.title() + ' message ' + str(index + 1)
+            xdo('type', text)
+            xdo('key', 'Return')
+            await self.dialog('Confirm recipients')
+            xdo('key', 'Left', 'Return')
+            result = await until(lambda: self.rows(
+                'SELECT body,image FROM space_posts WHERE space=%s AND sender=%s',
+                (space, self.names[index])), 'encrypted ' + kind + ' post')
+            assert len(result) == 1 and text not in result[0][0]
+            assert bool(result[0][1]) == channel
+            await asyncio.sleep(.5)
+        self.capture(kind + '-owner', owner)
+        self.capture(kind + '-member', peer)
+        print('PASS native', kind, 'creation, Copy code, join, recipient confirmation and posting',
+              flush=True)
+        if channel:
+            height = size(peer)[1]
+            await click(peer, 399, height - 114)
+            viewer = await self.dialog('Photo')
+            self.capture('channel-photo', viewer)
+            xdo('key', 'Escape')
+            await asyncio.sleep(.3)
+            await click(peer, 507, height - 148)
+            await until(lambda: self.rows(
+                'SELECT post FROM space_bookmarks WHERE space=%s AND username=%s',
+                (space, self.names[1])), 'channel bookmark')
+            print('PASS native photo upload, subscriber view and bookmark', flush=True)
+        else:
+            await self.ring(owner, space)
+        for window in windows:
+            xdo('windowfocus', window, 'key', 'Escape')
+        await asyncio.sleep(.4)
+
     async def run(self):
         codes = self.hub.accounts.new_pair()
-        async with await self.hub.start(0) as server:
+        async with self.serving() as server:
             self.port = server.sockets[0].getsockname()[1]
             first, _ = await self.register(0, codes[0])
             second, _ = await self.register(1, codes[1])
@@ -235,15 +375,17 @@ class Scenario:
             self.capture('conversation')
             print('PASS lost first reply, same-ID retry, no duplicate and bidirectional reads',
                   flush=True)
+            await self.ring(a)
+            await self.conversation(a, b, 'group')
+            await self.conversation(a, b, 'channel')
             await self.quit(second, b)
             await self.send(a, 'Here is one for later.', 3)
             assert self.receipts() == [(101, 2, 0), (202, 1, 1)]
             await self.quit(first, a)
             assert self.sessions() == 0
-            self.hub.disconnect()
         self.hub = ExerciseHub(self.root)
-        async with await self.hub.start(0) as server:
-            self.port = server.sockets[0].getsockname()[1]
+        # Local identities are bound to the service endpoint across restarts.
+        async with self.serving(self.port):
             restored = []
             for index in range(2):
                 proc, window = await self.launch()
@@ -253,7 +395,7 @@ class Scenario:
                 restored.append((proc, await self.open_chat(index, recovering=True)))
             await self.read(restored[1][1], 202, 3)
             assert self.receipts() == [(101, 2, 0), (202, 3, 0)]
-            assert rows(self.room, 'SELECT mid FROM messages ORDER BY mid') == [(1,), (2,), (3,)]
+            assert self.rows('SELECT mid FROM messages WHERE pair=1 ORDER BY mid') == [(1,), (2,), (3,)]
             await asyncio.sleep(1)
             self.capture('recovered')
             print('PASS offline message, service restart, native login and catch-up', flush=True)
@@ -264,12 +406,11 @@ class Scenario:
             await form(window, 93)
             assert await asyncio.wait_for(restored[0][0].wait(), 20) == 1
             assert self.hub.revoked and restored[1][0].returncode is None
-            assert rows(self.accounts, 'SELECT username FROM sessions') == [(self.names[1],)]
+            assert self.rows('SELECT username FROM sessions') == [(self.names[1],)]
             xdo('windowfocus', window, 'key', 'Escape')
             assert await asyncio.wait_for(proc.wait(), 8) == 0
             await self.quit(*restored[1])
             assert not self.sessions()
-            self.hub.disconnect()
             print('PASS logout-all closes only the affected account', flush=True)
 
     async def cleanup(self):
@@ -299,12 +440,20 @@ async def main():
         args.screenshots.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory) / 'state'
+        os.environ['XDG_DATA_HOME'] = str(Path(directory).absolute() / 'identities')
         initialize(root)
-        test = Scenario(root, args.desktop.resolve(), args.screenshots)
+        schema = schema_name(root)
         try:
-            await test.run()
+            test = Scenario(root, args.desktop.resolve(), args.screenshots)
+            try:
+                await test.run()
+            except Exception:
+                test.capture('failure')
+                raise
+            finally:
+                await test.cleanup()
         finally:
-            await test.cleanup()
+            drop_schema(schema)
 
 
 if __name__ == '__main__':

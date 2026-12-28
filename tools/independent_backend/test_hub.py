@@ -1,14 +1,15 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
-from pathlib import Path
 import secrets
 import ssl
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from hub import Hub, ensure_running, initialize, serve
+from client_keys import ClientKeys
+from hub import Hub, ensure_running, serve
+from pg_test import new_state
+import secure_direct
 import wire as w
 
 
@@ -33,10 +34,8 @@ def sync(pts):
 
 class HubTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name) / 'state'
-        initialize(self.root)
+        self.root = new_state(self)
+        self.keys = {}
         self.context = ssl.create_default_context(cafile=self.root / 'server.pem')
         await self.start()
         self.addAsyncCleanup(self.stop)
@@ -73,16 +72,30 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(writer.wait_closed(), 5)
 
     async def register(self, call, invite, name, password=None):
+        password = password or secrets.token_urlsafe(24)
+        keys = await asyncio.to_thread(ClientKeys, 'hub-tests', name, password)
         result = await call('register', invite=invite, username=name,
-                            password=password or secrets.token_urlsafe(24))
-        self.assertEqual(set(result), {'token'})
+                            password=password, public=keys.public)
+        self.assertEqual(set(result), {'token', 'public'})
+        self.assertEqual(result['public'], keys.public)
+        self.keys[name] = keys
         return result['token']
 
+    async def prepare(self, call, token, body):
+        profile = await call('me', token=token)
+        actor = profile['actor']
+        keys = self.keys[profile['username']]
+        keys.pin(profile['other'], profile['peer_key'])
+        keys.peer = profile['other']
+        return actor, keys, secure_direct.outgoing(body.hex(), actor, keys)
+
     async def rpc(self, call, token, body):
-        result = await call('rpc', token=token, body=body.hex())
+        actor, keys, packet = await self.prepare(call, token, body)
+        result = await call('rpc', token=token, body=packet)
         self.assertEqual(set(result), {'reply'})
-        self.assertTrue(result['reply'].startswith('OK '))
-        return bytes.fromhex(result['reply'][3:])
+        reply = secure_direct.incoming(result['reply'], actor, keys)
+        self.assertTrue(reply.startswith('OK '), reply)
+        return bytes.fromhex(reply[3:])
 
     async def test_ensure_reuses_running_service_and_invitations(self):
         first, _ = self.hub.accounts.new_pair()
@@ -98,7 +111,7 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
             await self.register(call, first, 'new_member')
 
     async def test_ensure_preserves_incomplete_state(self):
-        partial = self.root.parent / 'partial'
+        partial = self.root / 'partial'
         partial.mkdir(mode=0o700)
         marker = partial / 'server.pem'
         marker.write_bytes(b'original')
@@ -120,8 +133,7 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
             await self.start()
 
     async def test_untrusted_certificate(self):
-        other = self.root.parent / 'unrelated'
-        initialize(other)
+        other = new_state(self)
         wrong = ssl.create_default_context(cafile=other / 'server.pem')
         loop = asyncio.get_running_loop()
         previous = loop.get_exception_handler()
@@ -148,19 +160,20 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
         async with self.connect() as call:
             first = await self.register(call, a, 'red_fox')
             self.assertEqual(await call('me', token=first),
-                             {'actor': 101, 'username': 'red_fox', 'other': None})
+                             {'actor': 101, 'username': 'red_fox', 'other': None, 'peer_key': None})
             self.assertEqual(await call('rpc', token=first, body=STATE.hex()), {'error': 'waiting'})
             denied = await call('register', invite=a, username='second',
-                                password=secrets.token_urlsafe(24))
+                                password=secrets.token_urlsafe(24), public=secrets.token_hex(32))
             self.assertEqual(denied.get('error'), 'denied')
-            await self.register(call, b, 'blue_jay')
+            partner = await self.register(call, b, 'blue_jay')
+            _, _, wrong = await self.prepare(call, partner, send(202, 'wrong'))
             for fields in ({'actor': '202'}, {'pair': '1'}, {'username': 'blue_jay'},
                            {'actor': 202}, {'unexpected': []}):
-                result = await call('rpc', token=first, body=send(202, 'wrong').hex(), **fields)
+                result = await call('rpc', token=first, body=wrong, **fields)
                 self.assertEqual(result, {'error': 'format'})
             self.assertEqual(await call('rpc', token=first), {'error': 'format'})
             self.assertEqual(await call('me', token=first, body='unused'), {'error': 'format'})
-            self.assertEqual(await call('rpc', token=first, body=send(202, 'wrong').hex()),
+            self.assertEqual(await call('rpc', token=first, body=wrong),
                              {'reply': 'ERR PEER'})
             self.assertEqual(await call('rpc', token=first, body='202 ' + STATE.hex()),
                              {'reply': 'ERR FORMAT'})
@@ -245,10 +258,11 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await second('logout', token=one), {'ok': True})
             self.assertEqual(await first('rpc', token=one, body=STATE.hex()), {'error': 'denied'})
             three = (await first('login', **login))['token']
+            _, _, packet = await self.prepare(first, three, send(101, 'revoked'))
             self.assertEqual(await first('logout_all', token=three), {'ok': True})
             for token in (two, three):
                 self.assertEqual(await second('me', token=token), {'error': 'denied'})
-                result = await second('rpc', token=token, body=send(101, 'revoked').hex())
+                result = await second('rpc', token=token, body=packet)
                 self.assertEqual(result, {'error': 'denied'})
             self.assertEqual((await self.rpc(second, partner, history(202)))[8:12], w.ints(0))
 

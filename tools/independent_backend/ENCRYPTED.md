@@ -1,9 +1,9 @@
 # Encrypted Desktop preview
 
 This build connects a local Telegram Desktop UI to the independent service.
-Use the matching client and server in a **fresh private deployment**. Earlier
-accounts and unencrypted histories stay in the earlier deployment. There is no
-silent migration or plaintext fallback.
+Use matching client and server versions. Keep existing encrypted accounts
+and histories by following the [PostgreSQL migration guide](OPERATIONS.md#import-an-existing-encrypted-sqlite-deployment).
+Earlier plaintext histories stay with their original reader.
 
 ## Start a call
 
@@ -64,9 +64,9 @@ Check the fingerprints separately to verify identities.
   long histories can take time. New members cannot decrypt messages for
   which they were never recipients. Previously authorized recipients can
   retain copies. Removing a member cannot retract content already delivered.
-- The service stores SQLite databases. Each pair has a direct history file
-  under the rooms directory. The account database contains users, public keys,
-  spaces, posts and photos. Message and photo contents are ciphertext. The
+- The service stores users, public keys, direct histories by pair, groups,
+  channels, posts and photos in a private PostgreSQL schema. The client's local
+  SQLite file holds contact key pins. Message and photo contents are ciphertext. The
   server still sees usernames, public keys, titles, membership, invitations
   during use, message sizes, timestamps, read state, bookmark associations,
   call signaling and traffic patterns. It relays encrypted call media in
@@ -103,8 +103,7 @@ client identity.
 Use the dedicated [local-only build](README.md#build-and-run-on-linux-x86-64)
 and install the dependencies from `requirements-client.txt` in a private
 Python 3.10+ client environment. The configured Windows folder already includes
-the CPython 3.10 x86-64 packages for Ubuntu 22.04. The server needs the Python
-standard library and OpenSSL. Keep the server on loopback. See the
-[operator guide](OPERATIONS.md) for service setup and offline recovery.
-The [test plan](TESTING.md) lists deferred cases. No production sign-off
-or runtime verification is implied.
+the CPython 3.10 x86-64 packages for Ubuntu 22.04. The server requires PostgreSQL,
+the dependencies in `requirements-server.txt` and OpenSSL. Keep the service
+on loopback. See the [operator guide](OPERATIONS.md) for setup and recovery
+and the [test plan](TESTING.md) for regression and end-to-end scenarios.

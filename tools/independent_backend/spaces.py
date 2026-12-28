@@ -59,7 +59,7 @@ def _audience(packet):
 def _directory(db, space):
     return dict(db.execute("""
         SELECT m.username,k.public FROM space_members m
-        JOIN identities k ON k.username=m.username WHERE m.space=?
+        JOIN identities k ON k.username=m.username WHERE m.space=%s
     """, (space,)))
 
 
@@ -103,11 +103,11 @@ def _parse(command):
 
 def _members(db, space):
     return {row[0] for row in db.execute(
-        'SELECT username FROM space_members WHERE space=?', (space,))}
+        'SELECT username FROM space_members WHERE space=%s', (space,))}
 
 
 def _check_capacity(db, user):
-    count = db.execute('SELECT count(*) FROM space_members WHERE username=?', (user,)).fetchone()
+    count = db.execute('SELECT count(*) FROM space_members WHERE username=%s', (user,)).fetchone()
     _check(count[0] < MAX_SPACES, 'limit')
 
 
@@ -120,7 +120,7 @@ def _list(db, user):
                p.id,p.sender
         FROM space_members m JOIN spaces s ON s.id=m.space
         LEFT JOIN space_posts p ON p.id=(SELECT max(id) FROM space_posts WHERE space=s.id)
-        WHERE m.username=? ORDER BY p.id DESC,s.id DESC
+        WHERE m.username=%s ORDER BY p.id DESC NULLS LAST,s.id DESC
     """, (user,))
     return {'spaces': [
         dict(id=space, title=title, kind=kind, owner=owner, muted=bool(muted),
@@ -132,42 +132,52 @@ def _list(db, user):
 
 def _create(db, user, args):
     title, kind, nonce = args['title'], args['kind'], args['nonce']
-    old = db.execute('SELECT id,title,kind FROM spaces WHERE owner=? AND nonce=?',
+    old = db.execute('SELECT id,title,kind FROM spaces WHERE owner=%s AND nonce=%s',
                      (user, nonce)).fetchone()
     if old:
         _check(old[1:] == (title, kind), 'conflict')
         return {'id': old[0]}, set()
     _check_capacity(db, user)
-    space = db.execute('INSERT INTO spaces(owner,title,kind,nonce) VALUES (?,?,?,?)',
-                       (user, title, kind, nonce)).lastrowid
-    db.execute('INSERT INTO space_members(space,username) VALUES (?,?)', (space, user))
+    space = db.execute("""
+        INSERT INTO spaces(owner,title,kind,nonce) VALUES (%s,%s,%s,%s) RETURNING id
+    """, (user, title, kind, nonce)).fetchone()[0]
+    db.execute('INSERT INTO space_members(space,username) VALUES (%s,%s)', (space, user))
     return {'id': space}, {user}
 
 
 def _invite(db, space):
     now = int(time())
-    db.execute('DELETE FROM space_invites WHERE expires<=?', (now,))
-    count = db.execute('SELECT count(*) FROM space_invites WHERE space=?', (space,)).fetchone()
+    db.execute('DELETE FROM space_invites WHERE space=%s AND expires<=%s', (space, now))
+    count = db.execute('SELECT count(*) FROM space_invites WHERE space=%s', (space,)).fetchone()
     _check(count[0] < MAX_MEMBERS and len(_members(db, space)) < MAX_MEMBERS, 'limit')
     code = secrets.token_urlsafe(32)
-    db.execute('INSERT INTO space_invites VALUES (?,?,?)',
+    db.execute('INSERT INTO space_invites VALUES (%s,%s,%s)',
                (sha256(code.encode('ascii')).digest(), space, now + INVITE_TTL))
     return {'code': code}, set()
 
 
+def _lock_space(db, space):
+    # Serialize membership changes with audience checks, quota checks and
+    # post IDs. Read membership in a fresh statement after obtaining the lock.
+    db.execute('SELECT id FROM spaces WHERE id=%s FOR NO KEY UPDATE', (space,))
+
+
 def _join(db, user, digest):
-    row = db.execute('SELECT space FROM space_invites WHERE digest=? AND expires>?',
+    row = db.execute('SELECT space FROM space_invites WHERE digest=%s AND expires>%s',
                      (digest, int(time()))).fetchone()
     _check(row, 'invalid_invite')
     space = row[0]
+    _lock_space(db, space)
+    consumed = db.execute('DELETE FROM space_invites WHERE digest=%s AND space=%s AND expires>%s',
+                          (digest, space, int(time())))
+    _check(consumed.rowcount == 1, 'invalid_invite')
     members = _members(db, space)
     _check(user not in members, 'already_member')
     _check(len(members) < MAX_MEMBERS, 'limit')
     _check_capacity(db, user)
-    db.execute('DELETE FROM space_invites WHERE digest=?', (digest,))
     db.execute("""
         INSERT INTO space_members(space,username,seen)
-        SELECT ?,?,coalesce(max(id),0) FROM space_posts WHERE space=?
+        SELECT %s,%s,coalesce(max(id),0) FROM space_posts WHERE space=%s
     """, (space, user, space))
     return {'id': space}, members | {user}
 
@@ -178,9 +188,9 @@ def _history(db, user, command):
     rows = db.execute("""
         SELECT p.id,p.sender,p.body,p.stamp,p.image IS NOT NULL,b.post IS NOT NULL,p.nonce,k.public
         FROM space_posts p JOIN identities k ON k.username=p.sender
-        LEFT JOIN space_bookmarks b ON b.username=? AND b.space=p.space AND b.post=p.id
-        WHERE p.space=? AND (?=0 OR p.id<?) AND (?=0 OR b.post IS NOT NULL)
-        ORDER BY p.id DESC LIMIT ?
+        LEFT JOIN space_bookmarks b ON b.username=%s AND b.space=p.space AND b.post=p.id
+        WHERE p.space=%s AND (%s=0 OR p.id<%s) AND (NOT %s OR b.post IS NOT NULL)
+        ORDER BY p.id DESC LIMIT %s
     """, (user, space, before, before, saved, PAGE_SIZE + 1)).fetchall()
     posts = [dict(id=mid, sender=sender, text=text, date=stamp, nonce=nonce, public=public,
                   image=bool(image), saved=bool(marked))
@@ -190,19 +200,20 @@ def _history(db, user, command):
 
 def _bookmark(db, user, space, args):
     mid = args['post']
-    _check(db.execute('SELECT 1 FROM space_posts WHERE space=? AND id=?',
+    _check(db.execute('SELECT 1 FROM space_posts WHERE space=%s AND id=%s',
                       (space, mid)).fetchone(), 'not_found')
     if args['saved']:
-        db.execute('INSERT OR IGNORE INTO space_bookmarks VALUES (?,?,?)', (space, user, mid))
+        db.execute('INSERT INTO space_bookmarks VALUES (%s,%s,%s) ON CONFLICT DO NOTHING',
+                   (space, user, mid))
     else:
-        db.execute('DELETE FROM space_bookmarks WHERE space=? AND username=? AND post=?',
+        db.execute('DELETE FROM space_bookmarks WHERE space=%s AND username=%s AND post=%s',
                    (space, user, mid))
     return {'ok': True, 'saved': args['saved']}, {user}
 
 
 def _post(db, user, space, args):
     nonce, body, image = args['nonce'], args['text'], args['image']
-    old = db.execute('SELECT id,space,body,image FROM space_posts WHERE sender=? AND nonce=?',
+    old = db.execute('SELECT id,space,body,image FROM space_posts WHERE sender=%s AND nonce=%s',
                      (user, nonce)).fetchone()
     if old:
         _check(old[1:] == (space, body, image), 'conflict')
@@ -212,48 +223,19 @@ def _post(db, user, space, args):
     _check(len(directory) == len(_members(db, space)) and _audience(args['body_packet']) == audience
            and (not image or _audience(image) == audience), 'conflict')
     size = len(body.encode('utf-8')) + len(image or b'')
-    changed = db.execute('UPDATE spaces SET used=used+? WHERE id=? AND used<=?',
+    changed = db.execute('UPDATE spaces SET used=used+%s WHERE id=%s AND used<=%s',
                          (size, space, MAX_STORAGE - size))
     _check(changed.rowcount == 1, 'limit')
     mid = db.execute("""
-        INSERT INTO space_posts(space,sender,nonce,body,image,stamp) VALUES (?,?,?,?,?,?)
-    """, (space, user, nonce, body, image, int(time()))).lastrowid
+        INSERT INTO space_posts(space,sender,nonce,body,image,stamp) VALUES (%s,%s,%s,%s,%s,%s)
+        RETURNING id
+    """, (space, user, nonce, body, image, int(time()))).fetchone()[0]
     return {'id': mid}, _members(db, space)
 
 
 class Spaces:
     def __init__(self, accounts):
         self.accounts = accounts
-        with accounts._db() as db:
-            db.executescript("""
-                BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS spaces (
-                    id INTEGER PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(username),
-                    title TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('group','channel')),
-                    nonce TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,nonce));
-                CREATE TABLE IF NOT EXISTS space_members (
-                    space INTEGER NOT NULL REFERENCES spaces(id),
-                    username TEXT NOT NULL REFERENCES users(username),
-                    seen INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(space,username));
-                CREATE INDEX IF NOT EXISTS space_user ON space_members(username);
-                CREATE TABLE IF NOT EXISTS space_invites (
-                    digest BLOB PRIMARY KEY, space INTEGER NOT NULL REFERENCES spaces(id),
-                    expires INTEGER NOT NULL);
-                CREATE INDEX IF NOT EXISTS space_invite_expiry ON space_invites(expires);
-                CREATE INDEX IF NOT EXISTS space_invite_room ON space_invites(space);
-                CREATE TABLE IF NOT EXISTS space_posts (
-                    id INTEGER PRIMARY KEY, space INTEGER NOT NULL REFERENCES spaces(id),
-                    sender TEXT NOT NULL REFERENCES users(username), nonce TEXT NOT NULL,
-                    body TEXT NOT NULL, image BLOB, stamp INTEGER NOT NULL, UNIQUE(sender,nonce));
-                CREATE INDEX IF NOT EXISTS space_history ON space_posts(space,id);
-                CREATE TABLE IF NOT EXISTS space_bookmarks (
-                    space INTEGER NOT NULL, username TEXT NOT NULL,
-                    post INTEGER NOT NULL REFERENCES space_posts(id) ON DELETE CASCADE,
-                    PRIMARY KEY(space,username,post),
-                    FOREIGN KEY(space,username) REFERENCES space_members(space,username)
-                    ON DELETE CASCADE);
-            """)
 
     def request(self, username, command):
         try:
@@ -261,16 +243,21 @@ class Spaces:
             action, args = _parse(command)
             write = action not in ('list', 'history', 'members', 'image', 'search')
             with self.accounts._db(write=write) as db:
-                if not write:
-                    db.execute('BEGIN')
-                _check(db.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone(),
-                       'denied')
+                # All writers lock the acting user first, then a space. This
+                # also guards per-user membership caps and idempotency nonces
+                # when requests target different spaces concurrently.
+                query = 'SELECT 1 FROM users WHERE username=%s'
+                if write:
+                    query += ' FOR NO KEY UPDATE'
+                _check(db.execute(query, (username,)).fetchone(), 'denied')
                 if action == 'list':
                     return _list(db, username)
                 if action == 'create':
                     return _create(db, username, args)
                 if action == 'join':
                     return _join(db, username, args['code'])
+                if write:
+                    _lock_space(db, args['id'])
                 return self._member_request(db, username, action, args)
         except _Rejected as error:
             return {'error': str(error)}, set()
@@ -284,7 +271,7 @@ class Spaces:
         space = args['id']
         row = db.execute("""
             SELECT s.owner,s.kind,s.title FROM spaces s JOIN space_members m ON s.id=m.space
-            WHERE s.id=? AND m.username=?
+            WHERE s.id=%s AND m.username=%s
         """, (space, user)).fetchone()
         _check(row, 'denied')
         owner, kind = row[:2]
@@ -300,7 +287,7 @@ class Spaces:
             _check(target != owner, 'owner_required')
             members = _members(db, space)
             _check(target in members, 'not_found')
-            db.execute('DELETE FROM space_members WHERE space=? AND username=?', (space, target))
+            db.execute('DELETE FROM space_members WHERE space=%s AND username=%s', (space, target))
             return {'ok': True}, members
         if action in ('history', 'search'):
             return _history(db, user, args)
@@ -312,7 +299,7 @@ class Spaces:
         if action == 'image':
             row = db.execute("""
                 SELECT p.image,p.nonce,p.sender,k.public FROM space_posts p
-                JOIN identities k ON k.username=p.sender WHERE p.space=? AND p.id=?
+                JOIN identities k ON k.username=p.sender WHERE p.space=%s AND p.id=%s
             """, (space, args['post'])).fetchone()
             _check(row and row[0], 'not_found')
             return {'image': b64encode(row[0]).decode('ascii'), 'nonce': row[1],
@@ -320,15 +307,15 @@ class Spaces:
         if action == 'read':
             mid = args['through']
             if mid:
-                _check(db.execute('SELECT 1 FROM space_posts WHERE space=? AND id=?',
+                _check(db.execute('SELECT 1 FROM space_posts WHERE space=%s AND id=%s',
                                   (space, mid)).fetchone(), 'not_found')
             changed = db.execute("""
-                UPDATE space_members SET seen=? WHERE space=? AND username=? AND seen<?
+                UPDATE space_members SET seen=%s WHERE space=%s AND username=%s AND seen<%s
             """, (mid, space, user, mid))
         else:
             _check(action == 'mute')
-            muted = args['muted']
+            muted = int(args['muted'])
             changed = db.execute("""
-                UPDATE space_members SET muted=? WHERE space=? AND username=? AND muted!=?
+                UPDATE space_members SET muted=%s WHERE space=%s AND username=%s AND muted!=%s
             """, (muted, space, user, muted))
         return {'ok': True}, {user} if changed.rowcount else set()

@@ -1,7 +1,6 @@
 import asyncio
-from pathlib import Path
+from pg_test import new_state
 import secrets
-import tempfile
 import unittest
 from unittest.mock import AsyncMock
 
@@ -12,10 +11,7 @@ from signin import Connection, Rejected, relay
 
 class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
-        initialize(self.root)
+        self.root = new_state(self)
         self.cert = self.root / 'server.pem'
         self.hub = Hub(self.root)
         self.server = await self.hub.start(0)
@@ -38,6 +34,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         clients = (self.connect(), self.connect())
         for client, invite, name in zip(clients, invites, ('east_lab', 'west_lab')):
             await client.request('register', username=name, invite=invite, password=self.password)
+        for client in clients:
+            profile = await client.request('me')
+            self.assertEqual(client.keys.peer, profile['other'])
         return clients
 
     async def test_client_reconnect_and_revocation(self):
@@ -100,9 +99,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             Connection(self.cert, self.port, ssh='-V')
 
     async def test_missing_account_database_does_not_reinitialize(self):
-        (self.root / 'accounts.sqlite3').rename(self.root / 'saved.sqlite3')
+        (self.root / 'database').rename(self.root / 'saved')
         with self.assertRaises(ValueError):
             Hub(self.root)
         with self.assertRaises(FileExistsError):
             initialize(self.root)
-        self.assertFalse((self.root / 'accounts.sqlite3').exists())
+        self.assertFalse((self.root / 'database').exists())

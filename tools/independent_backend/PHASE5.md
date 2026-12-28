@@ -1,9 +1,11 @@
 # Historical Phase 5 Desktop preview
 
-This page describes the earlier build only. For current calls, encryption,
-privacy limits and key storage, use [the encrypted Desktop guide](ENCRYPTED.md).
+This page describes the earlier SQLite voice preview. For the current
+PostgreSQL service, see the [operator guide](OPERATIONS.md) and
+[encrypted Desktop guide](ENCRYPTED.md). Keep the earlier reader for legacy
+plaintext histories.
 
-Use the matching invitation-only [account service](ACCOUNTS.md), launcher
+The earlier preview uses its own invitation-only account service, launcher
 and local-lab build. The Windows shortcuts open the Linux build through WSLg.
 The standard Telegram build is separate.
 
@@ -52,9 +54,6 @@ bookmarks. The original posts remain in the conversation.
 
 ## Operating limits
 
-The [service guide](OPERATIONS.md) covers supervised startup, readiness,
-offline snapshots and recovery. These are single-host deployment tools for
-an invitation-only pilot on loopback. Use invented accounts and content.
-The service stores readable messages, photos, bookmarks and password
-verifiers. The [test plan](TESTING.md) includes the deferred acceptance cases.
-This preview has no production sign-off.
+The earlier preview stored readable messages, photos, bookmarks and
+password verifiers. It was intended for invented accounts and content
+on a private loopback deployment.

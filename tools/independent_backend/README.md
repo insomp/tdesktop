@@ -1,6 +1,8 @@
 # Offline two-account fixture
 
-For registration, sign-in, isolated histories, TLS and session revocation, use the [account service](ACCOUNTS.md). The instructions below cover the original unauthenticated fixture and the Desktop binary shared by both modes.
+The [authenticated account service](ACCOUNTS.md) stores conversations in
+[PostgreSQL](OPERATIONS.md). The offline demo below uses its own SQLite
+fixture and the same local-only Desktop executable.
 
 Use the **local build** to open two copies of the real Desktop UI. Ada (101) and Bo (202) share one conversation. Click the other person's name, type a short plain-text message and press Enter. The other window checks for changes every half second. Open the conversation there to send a read receipt, then reply.
 
@@ -61,13 +63,16 @@ python3 -B tools/independent_backend/chat.py --desktop out/Debug/Telegram --acto
 
 ## Run the Python tests
 
-From the repository root, use Python 3.10 or newer with SQLite. No packages from PyPI are needed. On Windows, substitute `python` for `python3`.
+For the offline fixture use Python 3.10+ with SQLite. From the repository
+root, run its protocol tests or a narrated simulation.
 
 ```sh
-python3 -B -m unittest discover -s tools/independent_backend -v
+python3 -B -m unittest discover -s tools/independent_backend -p test_lab.py -v
+python3 -B tools/independent_backend/demo.py
 ```
 
-This checks the in-memory service, retry behavior, snapshots, read boundaries, malformed requests and the actual child-process protocol. For a narrated simulation, run `python3 -B tools/independent_backend/demo.py`. These two commands do not compile or run C++.
+The [full regression and Desktop test plan](TESTING.md) also needs a disposable
+PostgreSQL database and both Python dependency sets.
 
 ## Run the native test on Linux
 

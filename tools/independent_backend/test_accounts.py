@@ -1,24 +1,23 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from hashlib import sha256
-from pathlib import Path
 import secrets
-import sqlite3
-import tempfile
 from threading import Barrier
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
+
+import psycopg
 
 import accounts
 from accounts import Accounts, AccountError, Principal
+from pg_test import new_state
+from spaces import Spaces
 
 
 class AccountsTest(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.path = Path(folder.name) / 'accounts.sqlite'
-        self.store = Accounts(self.path)
+        self.root = new_state(self)
+        self.store = Accounts(self.root)
         self.password = secrets.token_urlsafe(24)
 
     def test_pair_membership_and_restart(self):
@@ -28,9 +27,14 @@ class AccountsTest(unittest.TestCase):
         p = self.store.resolve(second)
         self.assertGreater(p.pair, 0)
         self.assertEqual(p, Principal(p.pair, 202, 'second_2', None))
+        with self.store._db() as db:
+            initial = db.execute("""
+                SELECT uid,pts,seen,unread FROM accounts WHERE pair=%s ORDER BY uid
+            """, (p.pair,)).fetchall()
+            self.assertEqual(initial, [(101, 1, 0, 0), (202, 1, 0, 0)])
         first = self.store.register(a, 'first', self.password)
         other = self.store.register(c, 'elsewhere', self.password)
-        reopened = Accounts(self.path)
+        reopened = Accounts(self.root)
         self.assertEqual(reopened.resolve(first), Principal(p.pair, 101, 'first', 'second_2'))
         self.assertEqual(reopened.resolve(second), Principal(p.pair, 202, 'second_2', 'first'))
         self.assertNotEqual(reopened.resolve(other).pair, p.pair)
@@ -56,20 +60,21 @@ class AccountsTest(unittest.TestCase):
 
     def test_minimum_maximum_passwords_and_storage(self):
         a, b = self.store.new_pair()
-        with closing(sqlite3.connect(self.path)) as db:
+        with self.store._db() as db:
             pending = set(db.execute('SELECT digest FROM invitations'))
             self.assertEqual(pending, {(sha256(i.encode()).digest(),) for i in (a, b)})
         minimum = secrets.token_urlsafe(16)[:15]
         maximum = 'λ' + secrets.token_urlsafe(96)[:127]
         first = self.store.register(a, 'four', minimum)
         second = self.store.register(b, 'y' * 24, maximum)
-        with closing(sqlite3.connect(self.path)) as db:
+        with self.store._db() as db:
             stored = set(db.execute('SELECT digest FROM sessions'))
             self.assertEqual(stored, {(sha256(i.encode()).digest(),) for i in (first, second)})
             self.assertEqual(db.execute('SELECT count(*) FROM invitations').fetchone(), (0,))
             self.assertEqual(db.execute('SELECT count(DISTINCT salt) FROM users').fetchone(), (2,))
-        self.assertEqual(self.path.stat().st_mode & 0o077, 0)
-        data = self.path.read_bytes()
+            rows = db.execute('SELECT salt,verifier FROM users').fetchall()
+            self.assertEqual([(len(s), len(v)) for s, v in rows], [(16, 32), (16, 32)])
+        data = b''.join(pair[0] for pair in stored | pending) + b''.join(s + v for s, v in rows)
         for secret in (a, b, first, second, minimum, maximum):
             self.assertNotIn(secret.encode(), data)
         self.store.login('four', minimum)
@@ -93,7 +98,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(self.store.resolve(other).actor, 202)
 
     def test_expiration_is_enforced_without_cleanup(self):
-        now = 1_800_000_000
+        now = 2_200_000_000
         with patch('accounts.time', return_value=now) as clock:
             a, b = self.store.new_pair()
             token = self.store.register(a, 'first', self.password)
@@ -115,7 +120,7 @@ class AccountsTest(unittest.TestCase):
             for _ in range(accounts.LOGIN_LIMIT):
                 with self.assertRaises(AccountError):
                     self.store.login('first', bad)
-            reopened = Accounts(self.path)
+            reopened = Accounts(self.root)
             clock.return_value += accounts.LOGIN_WINDOW - 1
             with patch('accounts._derive', wraps=accounts._derive) as derive:
                 with self.assertRaises(AccountError) as blocked:
@@ -151,19 +156,72 @@ class AccountsTest(unittest.TestCase):
         winner = next(token for token in results if token)
         self.assertEqual(self.store.resolve(winner).actor, 101)
 
-    def test_reject_unsafe_files(self):
-        link = self.path.with_suffix('.link')
-        link.symlink_to(self.path)
+    def test_reject_unsafe_state(self):
+        folder = self.root / 'unsafe'
+        folder.mkdir(mode=0o700)
+        link = self.root / 'link'
+        link.symlink_to(folder)
         with self.assertRaises(AccountError):
             Accounts(link)
-        self.path.chmod(0o640)
-        with self.assertRaises(AccountError):
-            Accounts(self.path)
-        folder = self.path.parent / 'public'
-        folder.mkdir()
         folder.chmod(0o755)
         with self.assertRaises(AccountError):
-            Accounts(folder / 'accounts.sqlite')
+            Accounts(folder)
+
+    def test_public_key_conflict_preserves_invitation(self):
+        a, b = self.store.new_pair()
+        public = secrets.token_hex(32)
+        self.store.register(a, 'first', self.password, public)
+        with self.assertRaises(AccountError):
+            self.store.register(b, 'second', self.password, public)
+        second = secrets.token_hex(32)
+        self.store.register(b, 'second', self.password, second)
+        self.assertEqual(self.store.identity('second'), second)
+
+    def test_database_outage_is_not_session_denial(self):
+        with patch('accounts.transaction', side_effect=psycopg.OperationalError('offline')):
+            with self.assertRaises(OSError):
+                self.store.resolve(secrets.token_urlsafe(32))
+
+    def test_concurrent_group_invite_redemption(self):
+        a, b = self.store.new_pair()
+        c, _ = self.store.new_pair()
+        for invite, name in ((a, 'owner'), (b, 'second'), (c, 'third')):
+            self.store.register(invite, name, self.password, secrets.token_hex(32))
+        spaces = Spaces(self.store)
+        command = dict(action='create', title='Council', kind='group', nonce=str(uuid4()))
+        group = spaces.request('owner', command)[0]['id']
+        code = spaces.request('owner', dict(action='invite', id=group))[0]['code']
+        ready = Barrier(2)
+
+        def join(user):
+            ready.wait(timeout=10)
+            return spaces.request(user, dict(action='join', code=code))[0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(join, ('second', 'third')))
+        self.assertCountEqual(replies, [{'id': group}, {'error': 'invalid_invite'}])
+        roster = spaces.request('owner', dict(action='members', id=group))[0]['members']
+        self.assertEqual(len(roster), 2)
+
+    def test_concurrent_group_quota_and_retry(self):
+        a, _ = self.store.new_pair()
+        self.store.register(a, 'owner', self.password, secrets.token_hex(32))
+        spaces = Spaces(self.store)
+        commands = [dict(action='create', title=t, kind='group', nonce=str(uuid4()))
+                    for t in ('North', 'South')]
+        ready = Barrier(2)
+
+        def create(command):
+            ready.wait(timeout=10)
+            return spaces.request('owner', command)[0]
+
+        with patch('spaces.MAX_SPACES', 1):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(create, commands))
+            self.assertEqual(results.count({'error': 'limit'}), 1)
+            winner = next(i for i, reply in enumerate(results) if 'id' in reply)
+            self.assertEqual(spaces.request('owner', commands[winner]), (results[winner], set()))
+        self.assertEqual(len(spaces.request('owner', {'action': 'list'})[0]['spaces']), 1)
 
 
 if __name__ == '__main__':

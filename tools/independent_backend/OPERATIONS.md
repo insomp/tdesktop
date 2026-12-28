@@ -1,129 +1,152 @@
 # Operating the private Desktop service
 
-This guide is for an operator on Linux. The [encrypted version](ENCRYPTED.md)
-needs fresh service state. Client identity backups are the user's responsibility
-and must remain separate from server backups. The preconfigured Windows shortcuts
-already start a separate on-demand instance. Keep its directory and port
-separate from the optional supervised service below. Never start both managers
-on the same data. All listeners bind to 127.0.0.1. No public endpoint, firewall
-change, privileged account or mobile client is required.
+The authenticated service uses PostgreSQL for accounts, direct conversations,
+groups and channels. Calls use an in-memory relay. The service listens on
+127.0.0.1 and supports one server process per deployment. Use synthetic data
+for this preview. The configured Windows shortcuts already manage a separate
+on-demand service. Run only one manager against a given deployment.
 
-## Install as an unprivileged user service
+## Prepare the database and application
 
-Use a dedicated unprivileged account, Python 3.10 or newer with SQLite,
-scrypt and TLS 1.3 support, the OpenSSL command-line tool and a systemd
-user manager. From the repository root, install the code and unit for a
-fresh deployment. The state directory must be empty at initialization.
-Skip initialization when recovering a snapshot.
+Use a dedicated unprivileged Linux account and a **dedicated UTF-8 PostgreSQL
+database**. The matching PostgreSQL role needs CONNECT and CREATE on that
+database to create and own its private schemas. Provision the database and
+role before setup. Use a local Unix socket with peer authentication. Keep
+database access private on the service host.
+
+Set `PGDATABASE` for all server and operator commands. Standard libpq settings
+such as `PGHOST`, `PGPORT` and `PGUSER` select the socket, port and role.
+Use the same settings for the user unit and operator shell. Keep credentials
+out of these examples, launchers, Git, command lines and client packages.
+
+The example uses the default PostgreSQL port, a user systemd manager,
+Python 3.10+ with venv, SQLite, scrypt and TLS 1.3, and the OpenSSL command
+line. From the repository root, adjust the database and socket names to
+match your installation. The unit reads the private configuration file below.
 
 ```sh
 set -eu
 umask 077
 src=tools/independent_backend
-app="$HOME/.local/lib/desktop-chat"
-state="$HOME/.local/state/desktop-chat"
+app="$HOME/.local/lib/desktop-chat-pg"
+state="$HOME/.local/state/desktop-chat-pg"
+config="$HOME/.config/desktop-chat"
 units="$HOME/.config/systemd/user"
-install -d -m 700 "$app" "$units" "$HOME/.local/state"
-for module in accounts bridge calls hub operations service spaces wire; do
+unit=desktop-chat-pg.service
+mkdir -p "$app" "$config" "$units" "$HOME/.local/state"
+export PGDATABASE=desktop_chat PGHOST=/var/run/postgresql
+(set -C; printf 'PGDATABASE=%s\nPGHOST=%s\n' "$PGDATABASE" "$PGHOST" > "$config/postgres.env")
+python3 -m venv "$app/venv"
+py="$app/venv/bin/python"
+"$py" -m pip install -r "$src/requirements-server.txt"
+for module in accounts bridge calls database hub migrate operations rooms service snapshot spaces wire; do
     install -m 600 "$src/$module.py" "$app/$module.py"
 done
-install -m 600 "$src/desktop-chat.service" "$units/desktop-chat.service"
-python3 -B "$app/hub.py" init --state "$state"
+install -m 600 "$src/account_schema.sql" "$src/room_schema.sql" "$app/"
+install -m 600 "$src/desktop-chat.service" "$units/$unit"
+```
+
+Choose one way to prepare a new state directory. The private `database`
+file identifies a schema in the selected database. Copying that file alone
+cannot recover the data. Each successful initialization, import or restore
+creates a separate schema and TLS certificate.
+
+## New deployment
+
+For an empty deployment run the following once. Skip this for an import
+or restore.
+
+```sh
+"$py" -B "$app/hub.py" init --state "$state"
+```
+
+## Import an existing encrypted SQLite deployment
+
+Close clients and stop the old service, including automatic launchers.
+Retain its application, state and protected backup for rollback. Keep each
+client's original local identity directory on that device. Confirm that the
+source includes the complete `accounts.sqlite3` and `rooms/` tree. A missing
+room file is treated as a pair that never started messaging. Resolve any
+pending SQLite journals or WAL files with the original deployment first.
+
+Use an unused destination outside the source directory, on the existing
+service host. Replace the example source with the actual encrypted state path.
+
+```sh
+old="$HOME/.local/state/desktop-chat"
+"$py" -B "$app/migrate.py" --state "$old" --out "$state"
+```
+
+The importer reads the source under an exclusive maintenance lock, checks
+SQLite integrity and imports accounts, password verifiers, public keys,
+invitations, throttle records, encrypted histories, photos, bookmarks,
+memberships, read state and events. It checks row counts, resets generated
+IDs and reports imported counts as JSON. Review the counts before cutover.
+Sessions stay in the earlier database. Users sign in again. Accounts without
+client identities and earlier plaintext conversations need their original
+reader. The importer cannot recover missing client keys or encrypt old chats.
+
+## Start and verify
+
+The unit expects `~/.local/state/desktop-chat-pg` and port 17443. If either
+changes, update both commands in the installed unit. Preserve the clients'
+original host alias and port so they can find their identity files. Stop any
+previous service on this port first.
+
+```sh
 systemctl --user daemon-reload
-systemctl --user enable --now desktop-chat.service
+systemctl --user enable --now "$unit"
+"$py" -B "$app/operations.py" health --state "$state"
+systemctl --user status "$unit"
 ```
 
-The unit uses a private file creation mask, resource limits, no core dumps,
-a startup readiness check and bounded restarts after failure. A user manager
-may stop at logout. Decide whether to provide a persistent manager under
-the host's account policy. Keep the service code and state out of Git.
-Issue account invitations privately using the existing [account procedure](ACCOUNTS.md).
-Only the public certificate belongs on client machines.
+Health checks the pinned TLS endpoint and database readiness and reports
+remaining certificate days. Monitor disk usage, certificate expiry and
+restarts. Share only the new public `server.pem` over a trusted channel.
+Sign in with a test pair and verify message history before resuming use.
+For rollback stop the new service and restore the earlier launcher, endpoint
+and certificate. Writes made after cutover remain in PostgreSQL.
 
-## Readiness and maintenance
-
-The following examples use the same shell variables as above. The readiness
-command verifies the recorded certificate and hostname, the expected service
-features and access to the account and bookmark schema. It reports remaining
-certificate days as JSON. It does not access a microphone or place a call.
+Issue account codes privately. The second command replaces the unused
+invitation of an incomplete pair. Substitute the registered username.
 
 ```sh
-python3 -B "$app/operations.py" health --state "$state"
-systemctl --user status desktop-chat.service
-journalctl --user-unit=desktop-chat.service --since today
+"$py" -B "$app/hub.py" invite --state "$state"
+"$py" -B "$app/operations.py" replace-invitation --state "$state" --username sample_user
 ```
 
-Monitor nonzero readiness exits, repeated restarts, disk use and certificate
-expiry. Arrange a certificate change and client redistribution before expiry.
-Keep the state, snapshots and any operator logs private. For a missing second
-account, the following command issues a replacement code for the unregistered
-slot of the named account's pair. The previous code becomes invalid. Use a
-private console and replace the example username.
+## Offline snapshots and recovery
+
+Stop clients, service and automatic launchers before backup. Use a new
+snapshot directory each time. The exclusive maintenance lock prevents
+overlap with the supervised server and invitation changes.
 
 ```sh
-python3 -B "$app/operations.py" replace-invitation --state "$state" --username sample_user
+snapshot="$HOME/.local/state/chat-$(date -u +%Y%m%dT%H%M%SZ)"
+systemctl --user stop "$unit"
+"$py" -B "$app/operations.py" backup --state "$state" --out "$snapshot"
+systemctl --user start "$unit"
 ```
 
-## Take an offline snapshot
+A single PostgreSQL read transaction exports ten durable tables as COPY
+text files. A versioned manifest records SHA-256 checksums. The snapshot
+excludes sessions, invitations, login attempts and the TLS private key.
+Protect the complete directory. It contains password verifiers, public
+keys, encrypted content and visible metadata. Checksums detect corruption
+but cannot authenticate a snapshot. Use only trusted operator-owned copies.
 
-Schedule a maintenance window. Close clients, stop the service and disable
-any alternate automatic start mechanism for the duration. A shared lock on
-the account database covers the service and invitation changes. The snapshot
-requires an exclusive lock. Earlier service versions lack this lock and must
-also be stopped. Choose a new output directory each time.
+Restore into a new directory and schema. Stop the active service before
+switching to the recovered state. Adjust both installed unit state paths
+before starting the restored service.
 
 ```sh
-umask 077
-install -d -m 700 "$HOME/.local/state/chat-snapshots"
-snapshot="$HOME/.local/state/chat-snapshots/$(date -u +%Y%m%dT%H%M%SZ)"
-systemctl --user stop desktop-chat.service
-python3 -B "$app/operations.py" backup --state "$state" --out "$snapshot"
-systemctl --user start desktop-chat.service
+restored="$HOME/.local/state/desktop-chat-recovered"
+"$py" -B "$app/operations.py" restore --snapshot "$snapshot" --out "$restored"
 ```
 
-If backup fails, preserve the original state. An incomplete directory has
-no usable manifest. Resolve the cause and retry using another new directory,
-or restart the original service if postponing the backup.
-
-SQLite's backup API copies the account and room databases. The tool removes
-session, login-attempt and invitation rows in the copy. It excludes the TLS
-private key. Database checks and SHA-256 checksums help catch damaged files.
-Checksums do not authenticate a snapshot. Use only trusted operator-controlled
-snapshots. They include encrypted histories, photos, visible metadata, usernames and
-password verifiers. Use protected storage, restrict access and apply an
-explicit retention schedule.
-
-## Recover to a new directory
-
-Keep the same client service namespace when changing the server certificate.
-Have each user retain their existing local key files. The operator cannot
-recover them from the snapshot.
-
-Stop the service before switching directories. Never overwrite the current
-state. Choose an unused destination. The tool checks the file list and
-checksums, generates a fresh certificate and key, restores all databases
-and clears sessions and outstanding invitations. The original directory
-remains available for rollback.
-
-```sh
-restored="$HOME/.local/state/desktop-chat-restored"
-python3 -B "$app/operations.py" restore --snapshot "$snapshot" --out "$restored"
-```
-
-For cutover, point both the service and readiness commands at the restored
-path in a private unit copy. Reload the user manager and start the service.
-Verify readiness, distribute the new public certificate over a trusted
-channel and sign in again. Issue fresh invitation codes where required.
-For rollback, stop the service, restore the earlier unit paths and certificate
-on clients, then restart. Changes made after the snapshot will not appear
-in a recovered database.
-
-## Scope
-
-This is a single-process, single-host pilot with SQLite and an in-memory voice
-relay. A restart ends active calls. The server accepts at most 64 simultaneous
-TLS connections. A signed-in Desktop session can use five connections.
-The unit is an optional deployment template. Before any real-user rollout,
-complete the [deferred checks](TESTING.md), rehearse recovery on a disposable
-host and resolve the privacy, capacity, key management and abuse-handling
-requirements described in the test plan.
+A failed import or restore can leave an unpublished directory. Keep the
+original service state intact and retry with a new destination. For recovery,
+follow the start and verification steps with `state="$restored"`. Distribute
+the new public certificate, have users sign in again and reissue invitations.
+Client identities require separate private backups as described in the
+[encrypted Desktop guide](ENCRYPTED.md).

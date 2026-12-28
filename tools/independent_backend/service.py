@@ -1,4 +1,5 @@
 """Persistent text and update history scoped to one pair."""
+from contextlib import contextmanager
 import sqlite3
 import time
 import wire as w
@@ -13,6 +14,7 @@ class Lab:
         self.sends_per_minute = sends_per_minute
         self.pinned = pinned
         self.clock = clock
+        self.pair = 1
         self.db = db = sqlite3.connect(path)
         db.row_factory = sqlite3.Row
         with db:
@@ -29,8 +31,12 @@ class Lab:
             """)
             if 'silent' not in {row['name'] for row in db.execute('PRAGMA table_info(messages)')}:
                 db.execute('ALTER TABLE messages ADD COLUMN silent INTEGER DEFAULT 0')
-            db.executemany("INSERT OR IGNORE INTO accounts VALUES (?,1,0,0)",
+            db.executemany("INSERT OR IGNORE INTO accounts(uid,pts,seen,unread) VALUES (?,1,0,0)",
                            [(uid,) for uid in w.PEOPLE])
+            # The offline fixture has one pair. Keep pre-migration fixture files usable.
+            for table in ('messages', 'accounts', 'events'):
+                if 'pair' not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
+                    db.execute(f'ALTER TABLE {table} ADD COLUMN pair INTEGER DEFAULT 1')
             if welcome and not db.execute('SELECT 1 FROM messages LIMIT 1').fetchone():
                 now = int(clock())
                 self._send(202, 101, 'Welcome to the local chat.', None, now)
@@ -39,37 +45,51 @@ class Lab:
     def close(self):
         self.db.close()
 
+    @contextmanager
+    def _transaction(self, write):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield
+
+    def _execute(self, sql, args):
+        # This adapter is used only by the single-pair, offline SQLite fixture.
+        return self.db.execute(sql.replace('%s', '?'), args)
+
     def _account(self, uid):
-        return self.db.execute('SELECT * FROM accounts WHERE uid=?', (uid,)).fetchone()
+        return self._execute('SELECT * FROM accounts WHERE pair=%s AND uid=%s', (self.pair, uid)).fetchone()
 
     def _event(self, uid, kind, mid, stamp):
-        self.db.execute('UPDATE accounts SET pts=pts+1 WHERE uid=?', (uid,))
+        self._execute('UPDATE accounts SET pts=pts+1 WHERE pair=%s AND uid=%s', (self.pair, uid))
         a = self._account(uid)
-        self.db.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
-                        (uid, a['pts'], kind, mid, stamp, a['unread']))
+        self._execute('INSERT INTO events(pair,uid,pts,kind,mid,stamp,unread) VALUES (%s,%s,%s,%s,%s,%s,%s)',
+                        (self.pair, uid, a['pts'], kind, mid, stamp, a['unread']))
         return a['pts']
 
     def _send(self, actor, dst, body, rid, now, silent=False):
-        old = self.db.execute('SELECT * FROM messages WHERE src=? AND rid=?',
-                              (actor, rid)).fetchone()
+        old = self._execute('SELECT * FROM messages WHERE pair=%s AND src=%s AND rid=%s',
+                              (self.pair, actor, rid)).fetchone()
         if old:
             if old['dst'] != dst or old['body'] != body or old['silent'] != silent:
                 raise ValueError('conflicting random_id')
             mid, now = old['mid'], old['stamp']
-            pts = self.db.execute(
-                "SELECT pts FROM events WHERE uid=? AND mid=? AND kind='new'",
-                (actor, mid)).fetchone()[0]
+            pts = self._execute(
+                "SELECT pts FROM events WHERE pair=%s AND uid=%s AND mid=%s AND kind='new'",
+                (self.pair, actor, mid)).fetchone()['pts']
         else:
             if self.sends_per_minute:
-                cutoff = self.db.execute(
-                    'SELECT stamp FROM messages WHERE src=? ORDER BY mid DESC LIMIT 1 OFFSET ?',
-                    (actor, self.sends_per_minute - 1)).fetchone()
+                cutoff = self._execute(
+                    'SELECT stamp FROM messages WHERE pair=%s AND src=%s ORDER BY mid DESC LIMIT 1 OFFSET %s',
+                    (self.pair, actor, self.sends_per_minute - 1)).fetchone()
                 if cutoff and cutoff['stamp'] > now - 60:
                     raise PermissionError('send rate exceeded')
-            mid = self.db.execute(
-                'INSERT INTO messages(src,dst,rid,body,stamp,silent) VALUES (?,?,?,?,?,?)',
-                (actor, dst, rid, body, now, silent)).lastrowid
-            self.db.execute('UPDATE accounts SET unread=unread+1 WHERE uid=?', (dst,))
+            # The transaction holds this pair's writer lock through event insertion.
+            mid = self._execute(
+                'SELECT coalesce(max(mid),0)+1 AS next_id FROM messages WHERE pair=%s',
+                (self.pair,)).fetchone()['next_id']
+            self._execute(
+                'INSERT INTO messages(pair,mid,src,dst,rid,body,stamp,silent) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
+                (self.pair, mid, actor, dst, rid, body, now, int(silent)))
+            self._execute('UPDATE accounts SET unread=unread+1 WHERE pair=%s AND uid=%s', (self.pair, dst))
             pts = self._event(actor, 'new', mid, now)
             self._event(dst, 'new', mid, now)
         return w.tag(w.SENT) + w.ints(2, mid, pts, 1, now)
@@ -77,30 +97,30 @@ class Lab:
     def _read(self, actor, other, upto, now):
         if upto < 0:
             raise ValueError('invalid read boundary')
-        mid = self.db.execute(
-            'SELECT max(mid) FROM messages WHERE dst=? AND src=? AND (mid<=? OR ?=0)',
-            (actor, other, upto, upto)).fetchone()[0] or 0
+        mid = self._execute(
+            'SELECT max(mid) AS last_id FROM messages WHERE pair=%s AND dst=%s AND src=%s AND (mid<=%s OR %s=0)',
+            (self.pair, actor, other, upto, upto)).fetchone()['last_id'] or 0
         a = self._account(actor)
         if mid <= a['seen']:
             return w.tag(w.AFFECTED) + w.ints(a['pts'], 0)
-        self.db.execute("""UPDATE accounts SET seen=?, unread=(
-            SELECT count(*) FROM messages WHERE dst=? AND mid>?) WHERE uid=?""",
-                        (mid, actor, mid, actor))
+        self._execute("""UPDATE accounts SET seen=%s, unread=(
+            SELECT count(*) FROM messages WHERE pair=%s AND dst=%s AND mid>%s) WHERE pair=%s AND uid=%s""",
+                        (mid, self.pair, actor, mid, self.pair, actor))
         pts = self._event(actor, 'in', mid, now)
         self._event(other, 'out', mid, now)
         return w.tag(w.AFFECTED) + w.ints(pts, 1)
 
     def _history(self, actor, other, offset, date, add, limit, high, low):
-        scope = ' FROM messages WHERE ((src=? AND dst=?) OR (src=? AND dst=?))'
-        args = (actor, other, other, actor)
-        total = self.db.execute('SELECT count(*)' + scope, args).fetchone()[0]
+        scope = ' FROM messages WHERE pair=%s AND ((src=%s AND dst=%s) OR (src=%s AND dst=%s))'
+        args = (self.pair, actor, other, other, actor)
+        total = self._execute('SELECT count(*) AS n' + scope, args).fetchone()['n']
         start = add
         if offset or date:
-            boundary = ' AND mid>=?' if offset else ' AND stamp>=?'
-            start += self.db.execute('SELECT count(*)' + scope + boundary,
-                                     args + (offset or date,)).fetchone()[0]
+            boundary = ' AND mid>=%s' if offset else ' AND stamp>=%s'
+            start += self._execute('SELECT count(*) AS n' + scope + boundary,
+                                     args + (offset or date,)).fetchone()['n']
         length = max(0, limit + min(0, start))
-        rows = self.db.execute('SELECT *' + scope + ' ORDER BY mid DESC LIMIT ? OFFSET ?',
+        rows = self._execute('SELECT *' + scope + ' ORDER BY mid DESC LIMIT %s OFFSET %s',
                                args + (length, max(0, start))).fetchall()
         rows = [m for m in rows if m['mid'] > low and (not high or m['mid'] < high)]
         head = w.tag(w.HISTORY) if len(rows) == total else w.tag(w.PAGE) + w.ints(0, total)
@@ -108,9 +128,9 @@ class Lab:
                 + w.vector() + w.vector() + w.users(actor))
 
     def _dialogs(self, actor):
-        top = self.db.execute(
-            'SELECT * FROM messages WHERE src=? OR dst=? ORDER BY mid DESC LIMIT 1',
-            (actor, actor)).fetchone()
+        top = self._execute(
+            'SELECT * FROM messages WHERE pair=%s AND (src=%s OR dst=%s) ORDER BY mid DESC LIMIT 1',
+            (self.pair, actor, actor)).fetchone()
         if not top and not self.pinned:
             return w.vector() * 4
         other = 303 - actor
@@ -121,9 +141,9 @@ class Lab:
     def _lookup(self, actor, ids):
         results = []
         for mid in ids:
-            row = self.db.execute(
-                'SELECT * FROM messages WHERE mid=? AND (src=? OR dst=?)',
-                (mid, actor, actor)).fetchone()
+            row = self._execute(
+                'SELECT * FROM messages WHERE pair=%s AND mid=%s AND (src=%s OR dst=%s)',
+                (self.pair, mid, actor, actor)).fetchone()
             results.append(w.message(actor, row, encrypted=self.encrypted) if row
                            else w.tag(w.EMPTY_MESSAGE) + w.ints(0, mid))
         return w.tag(w.HISTORY) + w.vector(results) + w.vector() + w.vector() + w.users(actor)
@@ -137,10 +157,10 @@ class Lab:
             return w.tag(w.EMPTY) + w.ints(now, 0)
         if cursor.total is not None and gap > cursor.total:
             return w.tag(w.TOO_LONG) + w.ints(remote)
-        rows = self.db.execute("""SELECT e.*, m.src, m.dst, m.body, m.silent
-            FROM events e JOIN messages m USING(mid)
-            WHERE e.uid=? AND pts>? ORDER BY pts LIMIT ?""",
-            (actor, cursor.pts, cursor.limit)).fetchall()
+        rows = self._execute("""SELECT e.*, m.src, m.dst, m.body, m.silent
+            FROM events e JOIN messages m USING(pair,mid)
+            WHERE e.pair=%s AND e.uid=%s AND pts>%s ORDER BY pts LIMIT %s""",
+            (self.pair, actor, cursor.pts, cursor.limit)).fetchall()
         new, receipts = [], []
         for event in rows:
             mid, pts = event['mid'], event['pts']
@@ -164,8 +184,7 @@ class Lab:
             raise PermissionError('unknown fixture actor')
         r = w.Reader(request)
         op = r.u32()
-        with self.db:
-            self.db.execute('BEGIN IMMEDIATE' if op in (w.SEND, w.READ) else 'BEGIN')
+        with self._transaction(op in (w.SEND, w.READ)):
             now = int(self.clock())
             if op in (w.GET_STATE, w.GET_PINNED_DIALOGS, w.GET_PEER_DIALOGS):
                 include = self.pinned

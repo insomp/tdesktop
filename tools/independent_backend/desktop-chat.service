@@ -1,14 +1,15 @@
 [Unit]
-Description=Private Desktop chat and voice relay
+Description=Private Desktop chat and calls with PostgreSQL
 After=network.target
 StartLimitIntervalSec=180
 StartLimitBurst=5
 
 [Service]
 Type=exec
-WorkingDirectory=%h/.local/lib/desktop-chat
-ExecStart=/usr/bin/python3 -E -s -B -u %h/.local/lib/desktop-chat/hub.py serve --state %h/.local/state/desktop-chat --port 17443
-ExecStartPost=/usr/bin/python3 -E -s -B %h/.local/lib/desktop-chat/operations.py health --state %h/.local/state/desktop-chat --port 17443 --wait 12
+EnvironmentFile=%h/.config/desktop-chat/postgres.env
+WorkingDirectory=%h/.local/lib/desktop-chat-pg
+ExecStart=%h/.local/lib/desktop-chat-pg/venv/bin/python -E -s -B -u %h/.local/lib/desktop-chat-pg/hub.py serve --state %h/.local/state/desktop-chat-pg --port 17443
+ExecStartPost=%h/.local/lib/desktop-chat-pg/venv/bin/python -E -s -B %h/.local/lib/desktop-chat-pg/operations.py health --state %h/.local/state/desktop-chat-pg --port 17443 --wait 12
 TimeoutStartSec=25s
 TimeoutStopSec=15s
 Restart=on-failure

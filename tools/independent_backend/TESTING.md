@@ -1,12 +1,19 @@
 # Desktop Chat test plan
 
-The original regression suite predates end-to-end encryption. Install the new client dependencies and use disposable identity directories before adapting it to this preview. It exercises account storage, TLS, the native login controller and message persistence. The end-to-end scenario opens the compiled Desktop application and uses the real forms, pinned conversation and composer. Both use disposable accounts. Never run them with real messages, a normal Telegram binary or a live account database.
+The suite runs against disposable PostgreSQL schemas and temporary client identities.
+It covers the authenticated server, encrypted client protocol, offline wire fixtures,
+migration and backup recovery. The native scenario drives the compiled Desktop UI.
+Use a dedicated test database with permission to create schemas and synthetic data only.
 
 ## Run the regression suite
 
-From the source root on Linux, use Python 3.10 or newer with SQLite, scrypt, TLS 1.3 and the OpenSSL command-line tool.
+From the source root on Linux, use Python 3.10+, SQLite for import fixtures,
+OpenSSL, and PostgreSQL 16. Configure the test role and Unix socket as in
+[Operations](OPERATIONS.md). In an isolated Python environment, run the following.
 
 ```sh
+export PGDATABASE=desktop_chat_test
+python3 -m pip install -r tools/independent_backend/requirements-server.txt -r tools/independent_backend/requirements-client.txt
 python3 -B -W error::ResourceWarning -m unittest discover -v -s tools/independent_backend
 ```
 
@@ -66,11 +73,12 @@ awk '/connect\(.*sa_family=AF_INET/ {
 | E2E-06 | Trace the native scenario and all its children while it runs on loopback. | At least one IP connection is attempted. Every IP destination is loopback. Any external target fails the check. | Connection audit |
 | MAN-01 | Use the installed platform shortcut and generate invitations with the operator tool. | Only the operator can issue invitations. The app opens without a terminal prompt. Verify keyboard navigation, masked fields, Show/Hide, retry and closing during sign-in. | Manual on each target OS |
 
-## Phase 4 cases for a later session
+## Groups, channels and media
 
-These are planned manual and service-level cases. The existing native scenario
-does not exercise the new window. Use two disposable account pairs on a fresh
-service, an invented group, an invented channel and a synthetic photo.
+The native scenario covers creating, joining and posting to groups, channel
+invitations, viewing a photo and saving a bookmark. Provide the GTK file picker
+and its compiled GSettings schemas. The encrypted integration tests cover
+authorization, transport, events and synthetic call media without a capture device.
 
 | ID | Action | Expected result |
 | --- | --- | --- |
@@ -85,11 +93,11 @@ service, an invented group, an invented channel and a synthetic photo.
 | E2E-10 | Switch between two drafts, remove a member, leave from another account and revoke all sessions for the owner. | Draft text and photos stay in their own conversations. Removed conversations disappear. Revoked sessions close. |
 | WIN-02 | Open the Windows invitation helper, cancel, reopen and confirm. Copy each account code in turn. | Cancel issues no invitations. Confirmation issues two distinct codes. Only the latest copy button indicates success, and each code pastes into its corresponding registration form. |
 
-## Deferred Phase 5 cases
+## Calls and service operations
 
 Use disposable pairs, authorized microphones, two headsets and non-sensitive
-speech. Keep any recording features off. These cases require a separate
-verification session. They are outside the existing automated Desktop scenario.
+speech. The native automated scenario checks ringing and decline. Use a separate
+verification session for hardware capture, acoustic quality and sustained calls.
 
 | ID | Action | Expected result |
 | --- | --- | --- |
@@ -102,11 +110,10 @@ verification session. They are outside the existing automated Desktop scenario.
 | OPS-01 | Start a disposable supervised instance. Check readiness with the correct certificate and an unrelated certificate. Exercise the restart policy in isolation. | Correct identity and schema pass. The unrelated certificate fails. The unit remains loopback-only and respects restart limits. |
 | OPS-02 | Attempt a backup during service activity. Then stop, back up and restore to an unused directory. Try a damaged snapshot and an existing destination separately. | Live backup is refused. Recovery preserves accounts, histories and bookmarks, rotates TLS identity and invalidates old codes and sessions. Invalid recovery cannot overwrite the original. |
 
-## Deferred encrypted Desktop cases
+## Encrypted Desktop cases
 
-Run these scenarios later with a separate service, temporary client data
-directories and authorized devices. Earlier unencrypted fixtures require
-updates for the new registration public key and encrypted wire format.
+Use separate identities and authorized devices for physical device checks.
+Synthetic packets exercise encryption and signaling independently of drivers.
 
 | ID | Action | Expected result |
 | --- | --- | --- |
@@ -125,3 +132,13 @@ updates for the new registration public key and encrypted wire format.
 - Message text, shared photos, send identifiers, delivery events and account records remain until the test deployment is retired. Stop the service after a test campaign, close all clients, and remove the complete disposable state directory and any copies or backups. A logout revokes sessions only. Do not restore an account database separately from its room files.
 - Each invitation expires after 24 hours and is single-use. Device tokens expire after 30 days. The service limits login attempts, concurrent password checks and sends. For suspected abuse, revoke affected sessions, restrict access to the private host and stop the test service as needed. Use separate deployments when testers must not share an operator.
 - Transport uses TLS. The encrypted build additionally protects content between clients. A real-user pilot requires an independently reviewed end-to-end encryption design covering identity verification, device enrollment, key rotation, recovery and device removal. It also requires per-conversation deletion and retention enforcement, abuse reporting and blocking, and a documented operator access policy. These remain outside the synthetic test deployment.
+
+## PostgreSQL checks
+
+| Suite | Coverage |
+| --- | --- |
+| `test_migrate.py` | SQLite source preservation, locked source, encrypted history, invitations, bookmarks, rollback, next IDs |
+| `test_rooms.py` | Concurrent sends from both actors, identical message IDs across pairs, retries and independent read state |
+| `test_accounts.py` | Race-safe invitation redemption, quotas and login throttling |
+| `test_operations.py` | Consistent backup, restore, expiring secrets, replacement invitations and corruption rejection |
+| `test_encrypted.py` | Local Desktop controller, TLS, identity pinning, protected media, membership changes and calls |

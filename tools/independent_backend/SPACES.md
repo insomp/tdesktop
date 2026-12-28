@@ -1,6 +1,6 @@
 # Desktop groups and channels
 
-This is a Phase 4 preview for the invitation-only [account service](ACCOUNTS.md).
+Groups and channels use the invitation-only [account service](ACCOUNTS.md).
 Use a dedicated local-lab Desktop build, matching launcher and matching service.
 The old offline fixture has no account identity and cannot access this feature.
 
@@ -47,9 +47,9 @@ messages, downloaded files or other copies. Rejoining requires an unused code.
 ## Data and limits
 
 - The service checks the signed-in account's membership for every conversation
-  operation. Room codes are stored as digests. Group messages, photos, read
-  position and mute settings reside in the service's account database.
-  Direct messages remain in the individual pair databases.
+  operation. Room codes are stored as digests. PostgreSQL holds encrypted
+  posts and photos, membership, bookmarks, read position and mute settings.
+  Direct conversations use separate tables scoped by pair.
 - A conversation allows 256 members and 64 MiB of encrypted
   message and photo data including envelope overhead. Each account can belong to 100 conversations.
   Names allow 80 printable characters. Each post allows 4,096 characters and

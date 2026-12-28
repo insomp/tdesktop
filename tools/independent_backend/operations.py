@@ -1,22 +1,27 @@
 """Operator tools for the private Desktop service. Use a dedicated Linux account."""
 import argparse
-from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import socket
-import sqlite3
 import ssl
 import stat
 import subprocess
 import time
 
+import psycopg
+from psycopg import sql
+
 from accounts import Accounts, INVITE_TTL
+from database import VERSION, transaction
 from hub import FEATURES, PORT, initialize, state_lock
+from snapshot import COLUMNS, TABLES, reset_sequences
+
+
+SNAPSHOT_FORMAT = 2
 
 
 def private(path, *, directory=False):
@@ -57,101 +62,98 @@ def health(root, port, wait):
             time.sleep(0.3)
 
 
-def digest(path):
-    private(path)
-    result = hashlib.sha256()
-    with path.open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            result.update(block)
-    return result.hexdigest()
-
-
-def copy_database(source, target, *, accounts=False):
-    private(source)
-    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as original:
-        with closing(sqlite3.connect(target)) as copied:
-            original.backup(copied)
-            if accounts:
-                with copied:
-                    copied.execute('PRAGMA secure_delete=ON')
-                    copied.execute('DELETE FROM sessions')
-                    copied.execute('DELETE FROM invitations')
-                    copied.execute('DELETE FROM attempts')
-                    if copied.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                      "AND name='space_invites'").fetchone():
-                        copied.execute('DELETE FROM space_invites')
-            if (copied.execute('PRAGMA quick_check').fetchall() != [('ok',)]
-                    or copied.execute('PRAGMA foreign_key_check').fetchone()):
-                raise ValueError('Incomplete or damaged database.')
-
-
-def inventory(root):
-    rooms = root / 'rooms'
-    private(rooms, directory=True)
-    result = ['accounts.sqlite3']
-    for path in sorted(rooms.iterdir()):
-        if not re.fullmatch(r'[1-9][0-9]*\.sqlite3', path.name):
-            raise ValueError('Unexpected room file. Check for an unclean service shutdown.')
-        private(path)
-        result.append('rooms/' + path.name)
-    return result
+def _copy_query(table, *, export):
+    direction = sql.SQL('TO STDOUT' if export else 'FROM STDIN')
+    columns = sql.SQL(', ').join(map(sql.Identifier, COLUMNS[table]))
+    return sql.SQL("COPY {} ({}) {} WITH (FORMAT text, ENCODING 'UTF8')").format(
+        sql.Identifier(table), columns, direction)
 
 
 def backup(root, output):
+    private(root, directory=True)
     check_distinct(root, output)
     with state_lock(root, snapshot=True):
-        names = inventory(root)
         output.mkdir(mode=0o700)
-        (output / 'rooms').mkdir(mode=0o700)
         files = {}
-        for name in names:
-            path = output / name
-            copy_database(root / name, path, accounts=name == 'accounts.sqlite3')
-            files[name] = digest(path)
-        manifest = dict(format=1, created=datetime.now(timezone.utc).isoformat(), files=files)
+        # Export every table inside the same repeatable-read snapshot. A
+        # complete history can exceed the normal per-request query deadline.
+        with transaction(root) as db, db.cursor() as cursor:
+            db.execute("SET LOCAL statement_timeout = '30min'")
+            db.execute("SET LOCAL bytea_output = 'hex'")
+            for table in TABLES:
+                name = table + '.copy'
+                checksum = hashlib.sha256()
+                with (output / name).open('xb') as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    with cursor.copy(_copy_query(table, export=True)) as copy:
+                        for block in copy:
+                            stream.write(block)
+                            checksum.update(block)
+                files[name] = checksum.hexdigest()
+        manifest = dict(format=SNAPSHOT_FORMAT, schema=VERSION,
+                        created=datetime.now(timezone.utc).isoformat(), files=files)
         with (output / 'manifest.json').open('x', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
             json.dump(manifest, stream, sort_keys=True, indent=2)
             stream.write('\n')
-    print(f'Saved {len(files)} databases. Protect the complete snapshot directory.')
+    print(f'Saved {len(files)} PostgreSQL tables. Protect the complete snapshot directory.')
 
 
 def restore(snapshot, output):
+    private(snapshot, directory=True)
     check_distinct(snapshot, output)
     manifest = snapshot / 'manifest.json'
     private(manifest)
+    if manifest.stat().st_size > 16384:
+        raise ValueError('Snapshot manifest too large.')
     data = json.loads(manifest.read_text(encoding='utf-8'))
-    names = inventory(snapshot)
-    if (not isinstance(data, dict) or data.get('format') != 1
-            or not isinstance(data.get('files'), dict) or sorted(data['files']) != names):
+    expected = {table + '.copy' for table in TABLES}
+    if (not isinstance(data, dict) or data.get('format') != SNAPSHOT_FORMAT
+            or data.get('schema') != VERSION or not isinstance(data.get('files'), dict)
+            or set(data['files']) != expected
+            or {path.name for path in snapshot.iterdir()} != expected | {'manifest.json'}):
         raise ValueError('Snapshot is incomplete or has an unknown format.')
-    for name in names:
-        if digest(snapshot / name) != data['files'][name]:
-            raise ValueError('Snapshot checksum mismatch.')
+    for name in expected:
+        private(snapshot / name)
+
+    def populate(db):
+        # Only import data for known columns. A damaged file rolls back
+        # both the data and the new schema before its binding is published.
+        with db.cursor() as cursor:
+            for table in TABLES:
+                name = table + '.copy'
+                checksum = hashlib.sha256()
+                with (snapshot / name).open('rb') as stream:
+                    with cursor.copy(_copy_query(table, export=False)) as copy:
+                        for block in iter(lambda: stream.read(1024 * 1024), b''):
+                            checksum.update(block)
+                            copy.write(block)
+                        if checksum.hexdigest() != data['files'][name]:
+                            raise ValueError('Snapshot checksum mismatch.')
+        reset_sequences(db)
+
     output.mkdir(mode=0o700)
-    stage = output / '.restoring'
-    initialize(stage)
-    (stage / 'rooms').mkdir(mode=0o700)
-    for name in names:
-        copy_database(snapshot / name, stage / name, accounts=name == 'accounts.sqlite3')
-    for name in ('rooms', 'server.key', 'server.pem', 'accounts.sqlite3'):
-        (stage / name).rename(output / name)
-    stage.rmdir()
+    initialize(output, populate=populate)
     print('Restored with a new server certificate. Redistribute server.pem and reissue invitations.')
 
 
 def replace_invitation(root, username):
     code = secrets.token_urlsafe(32)
-    with state_lock(root), Accounts(root / 'accounts.sqlite3')._db(write=True) as db:
+    with state_lock(root), Accounts(root)._db(write=True) as db:
+        # Serialize replacements on the registered user. If registration is
+        # redeeming the previous code, wait for its DELETE before checking
+        # whether the peer slot is still free.
         row = db.execute("""
-            SELECT pair,actor FROM users AS u WHERE u.username=? AND NOT EXISTS (
-                SELECT 1 FROM users AS peer WHERE peer.pair=u.pair AND peer.actor!=u.actor)
+            SELECT pair,actor FROM users WHERE username=%s FOR NO KEY UPDATE
         """, (username,)).fetchone()
         if not row:
             raise ValueError('Specify one registered username in an incomplete pair.')
         pair, actor = row
         other = 202 if actor == 101 else 101
-        db.execute('DELETE FROM invitations WHERE pair=? AND actor=?', (pair, other))
-        db.execute('INSERT INTO invitations VALUES (?,?,?,?)',
+        db.execute('DELETE FROM invitations WHERE pair=%s AND actor=%s', (pair, other))
+        if db.execute('SELECT 1 FROM users WHERE pair=%s AND actor=%s', (pair, other)).fetchone():
+            raise ValueError('Specify one registered username in an incomplete pair.')
+        db.execute('INSERT INTO invitations VALUES (%s,%s,%s,%s)',
                    (hashlib.sha256(code.encode('ascii')).digest(), pair, other,
                     int(time.time()) + INVITE_TTL))
     print(code)
@@ -188,7 +190,10 @@ def main():
             restore(root, args.out.absolute())
         else:
             replace_invitation(root, args.username)
-    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except psycopg.Error:
+        # Database diagnostics can include connection details and row contents.
+        parser.exit(1, 'Operation failed. Check PostgreSQL access and snapshot integrity.\n')
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Operation failed. {error}\n')
 
 
