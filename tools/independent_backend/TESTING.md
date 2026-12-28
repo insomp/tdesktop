@@ -66,9 +66,28 @@ awk '/connect\(.*sa_family=AF_INET/ {
 | E2E-06 | Trace the native scenario and all its children while it runs on loopback. | At least one IP connection is attempted. Every IP destination is loopback. Any external target fails the check. | Connection audit |
 | MAN-01 | Use the installed platform shortcut and generate invitations with the operator tool. | Only the operator can issue invitations. The app opens without a terminal prompt. Verify keyboard navigation, masked fields, Show/Hide, retry and closing during sign-in. | Manual on each target OS |
 
+## Phase 4 cases for a later session
+
+These are planned manual and service-level cases. The existing native scenario
+does not exercise the new window. Use two disposable account pairs on a fresh
+service, an invented group, an invented channel and a synthetic photo.
+
+| ID | Action | Expected result |
+| --- | --- | --- |
+| REG-12 | Exercise group and channel commands before completing registration, after sign-out and from an unrelated account. | The service denies access to data and writes. An ordinary membership denial leaves the signed-in account active. |
+| REG-13 | Join from another account pair, race two uses of one invitation and try an expired code. | At most one new member joins per code. An expired or consumed code cannot add a member. Neither paired direct thread changes. |
+| REG-14 | Replay the same post identifier and body after losing a reply, then change the body with the same identifier. | The original acknowledgment is stable. The changed request fails with a conflict. One post counts toward storage. |
+| REG-15 | Attempt to post as a channel subscriber, remove the owner, retrieve a photo from another room or read history after leaving. | The service rejects each operation. Other authorized conversations remain usable. |
+| REG-16 | Try oversized images, malformed JPEG framing, a 4,097-character message and a post exceeding the conversation quota. | The service rejects each before storing a post. Earlier history stays intact. |
+| E2E-07 | Open Groups and channels from the main menu, create a group and use Copy code to invite two members. Send text in both directions and attach a photo. | All three members can post. Recipients can open and save the shared JPEG. Uninvited accounts have no access. |
+| E2E-08 | Create a channel, invite a subscriber and publish a photo with a caption. Mute, publish, unmute and publish again while the subscriber views direct chat. | Subscriber has no composer. A muted post increases unread count silently. A subsequent unmuted post shows a clickable in-app banner. |
+| E2E-09 | Send at least 33 messages, scroll back, then reopen and sign back in after restarting the disposable service. | Earlier history pages load in order. Membership, photos, mute settings and read positions persist. Reading at the bottom clears unread counts. |
+| E2E-10 | Switch between two drafts, remove a member, leave from another account and revoke all sessions for the owner. | Draft text and photos stay in their own conversations. Removed conversations disappear. Revoked sessions close. |
+| WIN-02 | Open the Windows invitation helper, cancel, reopen and confirm. Copy each account code in turn. | Cancel issues no invitations. Confirmation issues two distinct codes. Only the latest copy button indicates success, and each code pastes into its corresponding registration form. |
+
 ## Test data and deployment limits
 
-- Use one private service directory per test deployment. Protect the operator account. Only the two members can access their pair through the service. The operator and anyone with filesystem access to the state can read all plaintext. No contact discovery beyond the paired user is provided.
-- Message text, send identifiers, delivery events and account records remain until the test deployment is retired. Stop the service after a test campaign, close all clients, and remove the complete disposable state directory and any copies or backups. A logout revokes sessions only. Do not restore an account database separately from its room files.
+- Use one private service directory per test deployment. Protect the operator account. Only the two members can access their pair through the service. The operator and anyone with filesystem access to the state can read all plaintext. Usernames are also visible to fellow members of a group or channel.
+- Message text, shared photos, send identifiers, delivery events and account records remain until the test deployment is retired. Stop the service after a test campaign, close all clients, and remove the complete disposable state directory and any copies or backups. A logout revokes sessions only. Do not restore an account database separately from its room files.
 - Each invitation expires after 24 hours and is single-use. Device tokens expire after 30 days. The service limits login attempts, concurrent password checks and sends. For suspected abuse, revoke affected sessions, restrict access to the private host and stop the test service as needed. Use separate deployments when testers must not share an operator.
 - Transport uses TLS. Messages are readable by the server. A real-user pilot requires an independently reviewed end-to-end encryption design covering identity verification, device enrollment, key rotation, recovery and device removal. It also requires per-conversation deletion and retention enforcement, abuse reporting and blocking, and a documented operator access policy. These remain outside the synthetic test deployment.

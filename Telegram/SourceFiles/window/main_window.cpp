@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/main_window.h"
 #ifdef TDESKTOP_LOCAL_LAB
 #include "core/local_login.h"
+#include "core/local_spaces.h"
 #endif
 #include "mtproto/local_lab.h"
 
@@ -592,6 +593,12 @@ QRect MainWindow::desktopRect() const {
 
 void MainWindow::init() {
 	initHook();
+
+#ifdef TDESKTOP_LOCAL_LAB
+	if (isPrimary() && !Core::LocalChatUsername().isEmpty()) {
+		Core::SetupLocalSpaces(body()->window());
+	}
+#endif
 
 	updatePalette();
 

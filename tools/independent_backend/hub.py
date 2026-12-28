@@ -19,12 +19,19 @@ import time
 from accounts import Accounts, AccountError
 from bridge import MAX_LINE, dispatch
 from service import Lab
+from spaces import Spaces
 from wire import READ, SEND, profiles, tag
 
 
 PORT = 17443
+SPACE_COMMAND_LIMIT = 1024 * 1024
+SPACE_REPLY_LIMIT = 2 * 1024 * 1024
+# The outer JSON string escapes quotes and backslashes in the command.
+SPACE_FRAME_LIMIT = 2 * SPACE_COMMAND_LIMIT + 512
+FEATURES = {'service': 'desktop-chat', 'spaces': 1}
 FIELDS = {
     'status': set(),
+    'features': set(),
     'register': {'username', 'password', 'invite'},
     'login': {'username', 'password'},
     'me': {'token'},
@@ -32,7 +39,16 @@ FIELDS = {
     'logout_all': {'token'},
     'rpc': {'token', 'body'},
     'watch': {'token'},
+    'spaces': {'token', 'command'},
+    'space_watch': {'token'},
 }
+
+
+def unique_fields(items):
+    data = dict(items)
+    if len(data) != len(items):
+        raise ValueError()
+    return data
 
 
 def private_directory(root):
@@ -66,6 +82,7 @@ class Hub:
         if not (root / 'accounts.sqlite3').is_file():
             raise ValueError('Missing account database. Restore the complete service state.')
         self.accounts = Accounts(root / 'accounts.sqlite3')
+        self.spaces = Spaces(self.accounts)
         self.rooms = root / 'rooms'
         private_directory(self.rooms)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -75,12 +92,13 @@ class Hub:
         self._attempts = deque()
         self._clients = set()
         self._watchers = {}
+        self._space_watchers = {}
         self.last_activity = time.monotonic()
 
     async def start(self, port=PORT):
         return await asyncio.start_server(
             self.client, '127.0.0.1', port, ssl=self.context, ssl_handshake_timeout=5,
-            limit=MAX_LINE + 512)
+            limit=SPACE_FRAME_LIMIT)
 
     async def authenticate(self, op, fields):
         now = time.monotonic()
@@ -94,9 +112,10 @@ class Hub:
             token = await asyncio.to_thread(action, **fields)
         return {'token': token}
 
-    async def watch(self, token, pair):
+    async def watch(self, token, key, *, spaces=False):
+        watchers = self._space_watchers if spaces else self._watchers
         event = asyncio.Event()
-        group = self._watchers.setdefault(pair, set())
+        group = watchers.setdefault(key, set())
         group.add(event)
         try:
             with suppress(asyncio.TimeoutError):
@@ -106,7 +125,33 @@ class Hub:
         finally:
             group.discard(event)
             if not group:
-                del self._watchers[pair]
+                del watchers[key]
+
+    async def space_request(self, token, username, command):
+        try:
+            if not 0 < len(command.encode('utf-8')) <= SPACE_COMMAND_LIMIT:
+                raise ValueError()
+            payload = json.loads(command, object_pairs_hook=unique_fields)
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (ValueError, RecursionError):
+            return {'result': {'error': 'invalid'}}
+        try:
+            result, recipients = await asyncio.to_thread(self.spaces.request, username, payload)
+            for recipient in recipients:
+                for event in self._space_watchers.get(recipient, ()):
+                    event.set()
+            if not isinstance(result, dict):
+                raise ValueError()
+            encoded = json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode()
+            if len(encoded) > SPACE_REPLY_LIMIT:
+                result = {'error': 'limit'}
+        except Exception:
+            # Never expose command contents, database errors or image data.
+            return {'error': 'unavailable'}
+        self.accounts.resolve(token)
+        # A room permission error must never revoke the account session.
+        return {'result': result}
 
     async def request(self, data, room):
         if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
@@ -114,9 +159,9 @@ class Hub:
         op = data.pop('op', None)
         if op not in FIELDS or set(data) != FIELDS[op]:
             raise ValueError()
-        if op == 'status':
+        if op in ('status', 'features'):
             self.last_activity = time.monotonic()
-            return {'service': 'desktop-chat'}
+            return FEATURES.copy() if op == 'features' else {'service': 'desktop-chat'}
         if op in ('register', 'login'):
             return await self.authenticate(op, data)
         token = data['token']
@@ -134,6 +179,10 @@ class Hub:
             return {'error': 'waiting'}
         if op == 'watch':
             return await self.watch(token, user.pair)
+        if op == 'space_watch':
+            return await self.watch(token, user.username, spaces=True)
+        if op == 'spaces':
+            return await self.space_request(token, user.username, data['command'])
         body = data['body'].encode('ascii')
         if not 0 < len(body) <= MAX_LINE - 5:
             raise ValueError()
@@ -151,8 +200,21 @@ class Hub:
                 event.set()
         return {'reply': reply.decode('ascii')}
 
+    async def poll_until_closed(self, data, room, closed):
+        # A disconnected listener should free its slot without waiting for the
+        # long poll to expire. Leave the reader untouched for the next request.
+        poll = asyncio.create_task(self.request(data, room))
+        try:
+            await asyncio.wait((poll, closed), return_when=asyncio.FIRST_COMPLETED)
+            if not closed.done():
+                return poll.result()
+        finally:
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
+
     async def client(self, reader, writer):
         room = {}
+        closed = asyncio.create_task(writer.wait_closed())
         try:
             if len(self._clients) >= 64:
                 return
@@ -161,16 +223,28 @@ class Hub:
                 if not line.endswith(b'\n'):
                     break
                 try:
-                    answer = await self.request(json.loads(line), room)
+                    data = json.loads(line.decode('utf-8'), object_pairs_hook=unique_fields)
+                    if len(line) > MAX_LINE + 512 and (
+                            not isinstance(data, dict) or data.get('op') != 'spaces'):
+                        raise ValueError()
+                    if isinstance(data, dict) and data.get('op') in ('watch', 'space_watch'):
+                        answer = await self.poll_until_closed(data, room, closed)
+                    else:
+                        answer = await self.request(data, room)
                 except AccountError:
                     answer = {'error': 'denied'}
                 except (ValueError, RecursionError):
                     answer = {'error': 'format'}
                 except (sqlite3.Error, OSError):
                     answer = {'error': 'unavailable'}
-                if writer.is_closing() or reader.at_eof():
+                finally:
+                    # Do not retain credentials or uploads while a connection is idle.
+                    line = data = None
+                if answer is None or writer.is_closing() or reader.at_eof():
                     break
-                writer.write(json.dumps(answer, separators=(',', ':')).encode() + b'\n')
+                writer.write(json.dumps(answer, ensure_ascii=False, separators=(',', ':')).encode()
+                             + b'\n')
+                del answer
                 await asyncio.wait_for(writer.drain(), timeout=5)
         except (OSError, asyncio.TimeoutError, ValueError):
             pass
@@ -180,12 +254,13 @@ class Hub:
             self._clients.discard(writer)
             writer.close()
             with suppress(OSError, asyncio.TimeoutError):
-                await asyncio.wait_for(writer.wait_closed(), timeout=2)
+                await asyncio.wait_for(closed, timeout=2)
 
     def disconnect(self):
-        for group in self._watchers.values():
-            for event in group:
-                event.set()
+        for watchers in (self._watchers, self._space_watchers):
+            for group in watchers.values():
+                for event in group:
+                    event.set()
         for writer in self._clients:
             writer.close()
 
@@ -235,9 +310,13 @@ def ensure_running(root, port, idle):
             try:
                 with socket.create_connection(('127.0.0.1', port), timeout=3) as channel:
                     with context.wrap_socket(channel, server_hostname='localhost') as secured:
-                        secured.sendall(b'{"op":"status"}\n')
+                        secured.sendall(b'{"op":"features"}\n')
                         with secured.makefile('rb') as reply:
-                            return json.loads(reply.readline(128)) == {'service': 'desktop-chat'}
+                            if json.loads(reply.readline(128)) != FEATURES:
+                                raise RuntimeError(
+                                    'The running service does not support spaces. '
+                                    'Close older clients and let the old service stop before retrying.')
+                            return True
             except ConnectionRefusedError:
                 return False
 

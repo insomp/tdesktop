@@ -4,6 +4,8 @@ This unofficial fork connects Telegram Desktop's chat UI to a separate
 invitation-only test service. [Create an account or sign in](tools/independent_backend/ACCOUNTS.md)
 inside the dedicated `TDESKTOP_LOCAL_LAB` build. The service authenticates
 users, checks pair membership and keeps a separate history per pair.
+The [Desktop groups and channels preview](tools/independent_backend/SPACES.md)
+adds separate invitations, photo sharing, unread counts and in-app alerts.
 Ordinary builds still use Telegram. Use test data only. The server sees plaintext.
 
 The earlier [offline fixture](tools/independent_backend/README.md) remains available

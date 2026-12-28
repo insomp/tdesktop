@@ -25,6 +25,8 @@ SUPPORTED = frozenset(w.tag(method).hex().encode() for method in (
     w.GET_HISTORY, w.LOOKUP, w.LOOKUP_ANDROID, w.READ, w.DIFF, w.DIFF_ANDROID,
 ))
 RPC_TIMEOUT = 2.1  # Leave time for the Unix bridge's 2.5 s deadline.
+SPACE_COMMAND_LIMIT = 1024 * 1024
+SPACE_REPLY_LIMIT = 2 * 1024 * 1024
 
 
 class Rejected(Exception):
@@ -114,11 +116,14 @@ class Connection:
         if self._reader is None or self._reader.at_eof():
             await self.close()
             self._reader, self._writer = await self._open()
-        self._writer.write(json.dumps(request, separators=(',', ':')).encode() + b'\n')
+        self._writer.write(json.dumps(request, ensure_ascii=False,
+                                      separators=(',', ':')).encode() + b'\n')
         await self._writer.drain()
         line = await self._reader.readline()
         if not line.endswith(b'\n'):
             raise ConnectionError('Incomplete server reply.')
+        if request['op'] == 'spaces' and len(line) > SPACE_REPLY_LIMIT + 32:
+            raise ValueError('Space response exceeds the size limit.')
         response = json.loads(line)
         if not isinstance(response, dict):
             raise ValueError('Unexpected server reply.')
@@ -141,7 +146,7 @@ class Connection:
     async def _request(self, op, fields):
         async with self._lock:
             if op not in ('login', 'register'):
-                if not self._token:
+                if not self._token or self.revoked.is_set():
                     raise Rejected('Sign in first.')
                 fields['token'] = self._token
             request = dict(op=op, **fields)
@@ -150,7 +155,7 @@ class Connection:
                     response = await self._send_message(request)
                 else:
                     response = await self._exchange(request)
-            except (OSError, ValueError, asyncio.TimeoutError, asyncio.CancelledError):
+            except (OSError, ValueError, RecursionError, asyncio.TimeoutError, asyncio.CancelledError):
                 await self.close(abort=True)
                 raise
             if response.get('error') == 'denied':
@@ -161,6 +166,11 @@ class Connection:
                 raise Rejected('Sign-in rejected. Check your details or try again later.')
             if 'error' in response:
                 raise ConnectionError('Service could not complete the request.')
+            if op == 'spaces':
+                result = response.get('result')
+                if not isinstance(result, dict):
+                    raise ValueError('Unexpected space response.')
+                return result
             if op in ('login', 'register'):
                 self.revoked.clear()
                 self._token = response['token']
@@ -170,26 +180,44 @@ class Connection:
                 self.revoked.set()
             return response
 
-    async def notifications(self):
-        listener = Connection(self._certificate, self.port, ssh=self.ssh,
-                              windows_ssh=self._executable == 'ssh.exe')
-        listener._token = self._token
+    def session_channel(self):
+        """Share revocation, but keep the TLS stream and request lock independent."""
+        if not self._token or self.revoked.is_set():
+            raise Rejected('Sign in first.')
+        channel = Connection(self._certificate, self.port, ssh=self.ssh,
+                             windows_ssh=self._executable == 'ssh.exe')
+        channel._token = self._token
+        channel.revoked = self.revoked
+        return channel
+
+    async def notifications(self, op='watch'):
+        if op not in ('watch', 'space_watch'):
+            raise ValueError('Unknown subscription.')
+        listener = self.session_channel()
+        loop = asyncio.get_running_loop()
+        resync_at = loop.time() + 30
         try:
             while self._token and not self.revoked.is_set():
                 try:
-                    answer = await listener.request('watch')
+                    answer = await listener.request(op)
                 except Rejected:
-                    self.revoked.set()
                     return
                 except (OSError, ValueError, asyncio.TimeoutError):
+                    resync_at = 0
                     await asyncio.sleep(2)
                     continue
-                if answer.get('changed'):
+                if self.revoked.is_set():
+                    return
+                # Recover events lost during reconnect or between long polls.
+                if answer.get('changed') or (op == 'space_watch' and loop.time() >= resync_at):
+                    resync_at = loop.time() + 30
                     yield True
         finally:
             await listener.close()
 
     async def finish(self):
+        if self.revoked.is_set():
+            self._token = None
         if self._token:
             try:
                 await self.request('logout')

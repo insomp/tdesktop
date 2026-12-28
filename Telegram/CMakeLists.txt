@@ -2994,6 +2994,9 @@ if (TDESKTOP_LOCAL_LAB)
     PRIVATE
         core/local_login.cpp
         core/local_login.h
+        core/local_media.h
+        core/local_spaces.cpp
+        core/local_spaces.h
     )
 endif()
 

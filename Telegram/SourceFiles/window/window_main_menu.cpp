@@ -7,6 +7,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_main_menu.h"
 
+#ifdef TDESKTOP_LOCAL_LAB
+#include "core/local_login.h"
+#include "core/local_spaces.h"
+#endif
+
 #include "api/api_news_feed.h"
 #include "apiwrap.h"
 #include "base/event_filter.h"
@@ -663,6 +668,26 @@ void MainMenu::setupMenu() {
 			st::mainMenuButton,
 			std::move(descriptor));
 	};
+#ifdef TDESKTOP_LOCAL_LAB
+	if (!Core::LocalChatUsername().isEmpty()) {
+		addAction(
+			rpl::single(u"Groups and channels"_q),
+			{ &st::menuIconGroups }
+		)->setClickedCallback([] { Core::ShowLocalSpaces(); });
+		addAction(
+			tr::lng_create_group_title(),
+			{ &st::menuIconGroups }
+		)->setClickedCallback([] { Core::ShowLocalSpaces(Core::SpaceAction::Group); });
+		addAction(
+			tr::lng_create_channel_title(),
+			{ &st::menuIconChannel }
+		)->setClickedCallback([] { Core::ShowLocalSpaces(Core::SpaceAction::Channel); });
+		addAction(
+			rpl::single(u"Join with a code"_q),
+			{ &st::menuIconUserShow }
+		)->setClickedCallback([] { Core::ShowLocalSpaces(Core::SpaceAction::Join); });
+	}
+#endif
 	const auto addBadgedAction = [&](
 			rpl::producer<QString> text,
 			IconDescriptor &&descriptor,
@@ -705,23 +730,28 @@ void MainMenu::setupMenu() {
 			object_ptr<Ui::PlainShadow>(_menu),
 			{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
 
-		AddMyChannelsBox(addAction(
-			tr::lng_create_group_title(),
-			{ &st::menuIconGroups }
-		), controller, true)->addClickHandler([=](Qt::MouseButton which) {
-			if (which == Qt::LeftButton) {
-				controller->showNewGroup();
-			}
-		});
+#ifdef TDESKTOP_LOCAL_LAB
+		if (Core::LocalChatUsername().isEmpty())
+#endif
+		{
+			AddMyChannelsBox(addAction(
+				tr::lng_create_group_title(),
+				{ &st::menuIconGroups }
+			), controller, true)->addClickHandler([=](Qt::MouseButton which) {
+				if (which == Qt::LeftButton) {
+					controller->showNewGroup();
+				}
+			});
 
-		AddMyChannelsBox(addAction(
-			tr::lng_create_channel_title(),
-			{ &st::menuIconChannel }
-		), controller, false)->addClickHandler([=](Qt::MouseButton which) {
-			if (which == Qt::LeftButton) {
-				controller->showNewChannel();
-			}
-		});
+			AddMyChannelsBox(addAction(
+				tr::lng_create_channel_title(),
+				{ &st::menuIconChannel }
+			), controller, false)->addClickHandler([=](Qt::MouseButton which) {
+				if (which == Qt::LeftButton) {
+					controller->showNewChannel();
+				}
+			});
+		}
 
 		addAction(
 			tr::lng_menu_contacts(),

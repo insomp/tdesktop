@@ -1,7 +1,7 @@
 """Launch one Desktop window with its native registration and sign-in dialog."""
 import argparse
 import asyncio
-from contextlib import suppress
+from contextlib import aclosing, suppress
 import json
 import mmap
 import os
@@ -12,7 +12,7 @@ import tempfile
 
 from bridge import MAX_LINE
 from chat import check_binary, desktop_env
-from signin import Connection, Rejected, relay
+from signin import Connection, Rejected, SPACE_COMMAND_LIMIT, SPACE_REPLY_LIMIT, relay
 
 
 FIELDS = {
@@ -22,9 +22,16 @@ FIELDS = {
     'poll': set(),
     'cancel': set(),
     'watch': set(),
+    'space_watch': set(),
+    'spaces': {'command'},
 }
 NAME = re.compile('[a-z][a-z0-9_]{3,23}')
 LOGIN_LIMIT = 4096
+SPACE_FRAME_LIMIT = 2 * SPACE_COMMAND_LIMIT + 512
+
+
+class InvalidSpaceCommand(ValueError):
+    pass
 
 
 def error(code):
@@ -39,12 +46,25 @@ def unique_fields(items):
 
 
 def parse(line):
-    if len(line) > LOGIN_LIMIT or not line.endswith(b'\n'):
+    if len(line) > SPACE_FRAME_LIMIT or not line.endswith(b'\n'):
         raise ValueError()
     data = json.loads(line.decode('utf-8'), object_pairs_hook=unique_fields)
-    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+    if not isinstance(data, dict):
         raise ValueError()
     op = data.pop('op', None)
+    if op == 'spaces':
+        command = data.get('command')
+        if set(data) != FIELDS[op] or not isinstance(command, str):
+            raise InvalidSpaceCommand()
+        try:
+            if not 0 < len(command.encode('utf-8')) <= SPACE_COMMAND_LIMIT:
+                raise InvalidSpaceCommand()
+        except UnicodeEncodeError:
+            raise InvalidSpaceCommand() from None
+        return op, data
+    if (len(line) > LOGIN_LIMIT or not isinstance(op, str)
+            or not all(isinstance(v, str) for v in data.values())):
+        raise ValueError()
     if op not in FIELDS or set(data) != FIELDS[op]:
         raise ValueError()
     if 'username' in data:
@@ -62,14 +82,16 @@ class Controller:
         self.login = folder / 'login.sock'
         self.endpoint = folder / 'chat.sock'
         self._auth = self._bridge = None
+        self._spaces = None
         self._username = None
         self._lock = asyncio.Lock()
         self._active = asyncio.Event()
         self._stopping = False
         self._clients = set()
+        self._subscriptions = {}
 
     async def start(self):
-        self._auth = await asyncio.start_unix_server(self.client, self.login, limit=LOGIN_LIMIT)
+        self._auth = await asyncio.start_unix_server(self.client, self.login, limit=SPACE_FRAME_LIMIT)
         self.login.chmod(0o600)
 
     async def close(self):
@@ -84,6 +106,9 @@ class Controller:
             await asyncio.gather(*clients, return_exceptions=True)
             for server in servers:
                 await server.wait_closed()
+            if self._spaces is not None:
+                await self._spaces.close()
+                self._spaces = None
             await self.connection.finish()
 
     async def watch(self):
@@ -126,6 +151,20 @@ class Controller:
         return {'status': 'ready', 'actor': actor, 'username': self._username, 'other': other}
 
     async def request(self, op, fields):
+        if op == 'spaces':
+            if self._stopping or not self._active.is_set() or self.connection.revoked.is_set():
+                return {'error': 'denied'}
+            try:
+                if self._spaces is None:
+                    self._spaces = self.connection.session_channel()
+                result = await self._spaces.request('spaces', command=fields['command'])
+                if self._stopping or self.connection.revoked.is_set():
+                    return {'error': 'denied'}
+                return result
+            except Rejected:
+                return {'error': 'denied'}
+            except (OSError, ValueError, RecursionError, asyncio.TimeoutError):
+                return {'error': 'unavailable'}
         async with self._lock:
             if self._stopping or self._active.is_set():
                 return error('denied')
@@ -158,6 +197,45 @@ class Controller:
                     await self.connection.finish()
                 return error('unavailable')
 
+    async def notify(self, op, subscribers):
+        async with aclosing(self.connection.notifications(op)) as stream:
+            async for _ in stream:
+                for event in subscribers:
+                    event.set()
+
+    async def subscribe(self, op, reader, writer):
+        # Multiple views of one account share a single TLS long poll per topic.
+        if op not in self._subscriptions:
+            subscribers = set()
+            listener = asyncio.create_task(self.notify(op, subscribers))
+            self._subscriptions[op] = subscribers, listener
+        subscribers, listener = self._subscriptions[op]
+        changed = asyncio.Event()
+        subscribers.add(changed)
+
+        async def write_changes():
+            while True:
+                await changed.wait()
+                if self._stopping or self.connection.revoked.is_set():
+                    return
+                changed.clear()
+                writer.write(b'changed\n')
+                await asyncio.wait_for(writer.drain(), 2)
+
+        tasks = [asyncio.create_task(write_changes()), asyncio.create_task(reader.read(1))]
+        try:
+            done, _ = await asyncio.wait([*tasks, listener], return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            subscribers.discard(changed)
+            if not subscribers:
+                del self._subscriptions[op]
+                tasks.append(listener)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def client(self, reader, writer):
         if self._stopping:
             writer.close()
@@ -167,22 +245,25 @@ class Controller:
         try:
             try:
                 op, fields = parse(await asyncio.wait_for(reader.readline(), 5))
+            except InvalidSpaceCommand:
+                response = {'error': 'invalid'}
             except (ValueError, RecursionError, asyncio.TimeoutError):
                 response = error('invalid')
             else:
-                if op == 'watch':
-                    if self._active.is_set():
-                        async for _ in self.connection.notifications():
-                            writer.write(b'changed\n')
-                            await asyncio.wait_for(writer.drain(), 2)
+                if op in ('watch', 'space_watch'):
+                    if self._active.is_set() and not self.connection.revoked.is_set():
+                        await self.subscribe(op, reader, writer)
                         return
-                    response = error('denied')
+                    response = error('denied') if op == 'watch' else {'error': 'denied'}
                 else:
                     response = await self.request(op, fields)
                 fields.clear()
-            writer.write(json.dumps(response, separators=(',', ':')).encode() + b'\n')
+            payload = json.dumps(response, ensure_ascii=False, separators=(',', ':')).encode()
+            if len(payload) > SPACE_REPLY_LIMIT:
+                payload = b'{"error":"limit"}'
+            writer.write(payload + b'\n')
             await asyncio.wait_for(writer.drain(), 5)
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, Rejected, asyncio.TimeoutError):
             pass
         finally:
             self._clients.discard(task)

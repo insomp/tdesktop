@@ -1,6 +1,6 @@
 # Chat with two registered accounts
 
-This is an invitation-only test service for one-to-one text chat. It reuses the [local-only Linux Desktop build](README.md#build-and-run-on-linux-x86-64). Use Python 3.10 or later with SQLite, scrypt and TLS 1.3 support. The server also uses the OpenSSL command-line tool. Run the examples from the repository root. Use test accounts and messages only.
+This is an invitation-only test service for one-to-one text chat and [groups and channels](SPACES.md). It reuses the [local-only Linux Desktop build](README.md#build-and-run-on-linux-x86-64). Use Python 3.10 or later with SQLite, scrypt and TLS 1.3 support. The server also uses the OpenSSL command-line tool. Run the examples from the repository root. Use test accounts and messages only.
 
 ## Use the native sign-in screen
 
@@ -63,7 +63,7 @@ Use a username of 4–24 lowercase ASCII letters, digits or underscores starting
 
 ## Limits
 
-The server stores readable messages until the operator removes the test state. There is no end-to-end encryption, public signup, password recovery, media, group chat or individual message deletion. Use a dedicated state directory per test deployment. To retire a test, stop the service and remove its complete state and any backups. Keep the account database and conversation files together when restoring state.
+The server stores readable messages and photos until the operator removes the test state. There is no end-to-end encryption, public signup, password recovery or individual message deletion. Groups and channels support photos. Direct chat remains text-only. Use a dedicated state directory per test deployment. To retire a test, stop the service and remove its complete state and any backups. Keep the account database and conversation files together when restoring state.
 
 This pilot assumes trusted devices and a trusted server operator. Do not use it for sensitive messages or expose the server on a public interface. Unsupported Desktop features can still appear in the UI, and their calls fail locally.
 
