@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/main_window.h"
+#include "mtproto/local_lab.h"
 
 #include "api/api_updates.h"
 #include "apiwrap.h"
@@ -64,6 +65,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Window {
 namespace {
+
+[[nodiscard]] QString LocalChatTitle() {
+	return (MTP::LocalLab::Actor() == 101)
+		? u"Ada · Local chat"_q
+		: u"Bo · Local chat"_q;
+}
 
 constexpr auto kSaveWindowPositionTimeout = crl::time(1000);
 
@@ -588,7 +595,7 @@ void MainWindow::init() {
 		}, lifetime());
 	}
 	refreshTitleWidget();
-	if constexpr (Core::BuildIsCanary) {
+	if constexpr (Core::BuildIsCanary || MTP::LocalLab::Enabled()) {
 		setupCanaryTitleLabel();
 	}
 
@@ -743,7 +750,9 @@ void MainWindow::setupCanaryTitleLabel() {
 	const auto label = Ui::CreateTitleSubWidget(
 		title,
 		st::titleSubWidgetStyle,
-		rpl::single(Core::CanaryTitleLabel()),
+		rpl::single(MTP::LocalLab::Enabled()
+			? LocalChatTitle()
+			: Core::CanaryTitleLabel()),
 		layout->value(
 		) | rpl::map([](const Ui::Platform::TitleLayout &layout) {
 			return layout.onLeft() ? style::al_right : style::al_left;
@@ -758,6 +767,9 @@ void MainWindow::setupCanaryTitleLabel() {
 }
 
 QString MainWindow::nativeTitleSuffix() const {
+	if constexpr (MTP::LocalLab::Enabled()) {
+		return u" · "_q + LocalChatTitle();
+	}
 	if constexpr (Core::BuildIsCanary) {
 		const auto title = titleWidget();
 		if (!title || title->isHidden()) {

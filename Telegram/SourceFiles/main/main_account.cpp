@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session_settings.h"
 #include "mainwidget.h"
 #include "media/audio/media_audio.h"
+#include "mtproto/local_lab.h"
 #include "mtproto/mtproto_config.h"
 #include "storage/localstorage.h"
 #include "storage/serialize_common.h"
@@ -490,6 +491,37 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 		}
 	});
 
+#ifdef TDESKTOP_LOCAL_LAB
+	const auto actor = MTP::LocalLab::Actor();
+	const auto ada = (actor == 101);
+	using Flag = MTPDuser::Flag;
+	createSession(MTP_user(
+		MTP_flags(Flag::f_self
+			| Flag::f_first_name
+			| Flag::f_username
+			| Flag::f_stories_unavailable),
+		MTP_long(actor),
+		MTPlong(),
+		MTP_string(ada ? "Ada" : "Bo"),
+		MTPstring(),
+		MTP_string(ada ? "local_ada" : "local_bo"),
+		MTPstring(),
+		MTPUserProfilePhoto(),
+		MTPUserStatus(),
+		MTPint(),
+		MTPVector<MTPRestrictionReason>(),
+		MTPstring(),
+		MTPstring(),
+		MTPEmojiStatus(),
+		MTPVector<MTPUsername>(),
+		MTPRecentStory(),
+		MTPPeerColor(),
+		MTPPeerColor(),
+		MTPint(),
+		MTPlong(),
+		MTPlong(),
+		MTPlong()));
+#else
 	if (!_mtpKeysToDestroy.empty()) {
 		destroyMtpKeys(base::take(_mtpKeysToDestroy));
 	}
@@ -503,6 +535,7 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 				? std::move(_storedSessionSettings)
 				: std::make_unique<SessionSettings>()));
 	}
+#endif
 	_storedSessionSettings = nullptr;
 
 	if (const auto session = maybeSession()) {
@@ -534,6 +567,10 @@ bool Account::checkForNewSession(const MTP::Response &message) {
 }
 
 void Account::logOut() {
+	if constexpr (MTP::LocalLab::Enabled()) {
+		Core::Quit();
+		return;
+	}
 	if (_loggingOut) {
 		return;
 	}

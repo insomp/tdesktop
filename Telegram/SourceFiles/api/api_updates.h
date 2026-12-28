@@ -103,6 +103,7 @@ private:
 
 	void updateOnline(crl::time lastNonIdleTime, bool gotOtherOffline);
 	void sendPing();
+	void requestInitialState();
 	void getDifferenceByPts();
 	void getDifferenceAfterFail();
 

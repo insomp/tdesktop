@@ -9,12 +9,15 @@ option(TDESKTOP_BUILD_UPDATE_TESTS "Build the focused update verification test."
 set(TDESKTOP_API_ID "0" CACHE STRING "Provide 'api_id' for the Telegram API access.")
 set(TDESKTOP_API_HASH "" CACHE STRING "Provide 'api_hash' for the Telegram API access.")
 
-if (TDESKTOP_API_TEST)
+if (TDESKTOP_LOCAL_LAB)
+    set(TDESKTOP_API_ID 0)
+    set(TDESKTOP_API_HASH "local-only")
+elseif (TDESKTOP_API_TEST)
     set(TDESKTOP_API_ID 17349)
     set(TDESKTOP_API_HASH 344583e45741c457fe1862106095a5eb)
 endif()
 
-if (TDESKTOP_API_ID STREQUAL "0" OR TDESKTOP_API_HASH STREQUAL "")
+if (NOT TDESKTOP_LOCAL_LAB AND (TDESKTOP_API_ID STREQUAL "0" OR TDESKTOP_API_HASH STREQUAL ""))
     message(FATAL_ERROR
     " \n"
     " PROVIDE: -D TDESKTOP_API_ID=[API_ID] -D TDESKTOP_API_HASH=[API_HASH]\n"

@@ -56,6 +56,13 @@ include(cmake/target_prepare_qrc.cmake)
 
 include(cmake/options.cmake)
 
+option(TDESKTOP_LOCAL_LAB "Use the two-user local backend in an isolated Desktop build" OFF)
+if (TDESKTOP_LOCAL_LAB)
+    add_compile_definitions(TDESKTOP_LOCAL_LAB)
+    set(DESKTOP_APP_DISABLE_AUTOUPDATE ON)
+    set(DESKTOP_APP_DISABLE_CRASH_REPORTS ON)
+endif()
+
 include(cmake/external/qt/package.cmake)
 
 set(desktop_app_skip_libs

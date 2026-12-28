@@ -6,6 +6,13 @@ GET_STATE = 0xEDD4882A
 GET_DIALOGS = 0xA0F4CB4F
 GET_DIALOG_FILTERS = 0xEFD48C89
 GET_PINNED_DIALOGS = 0xD6B94DF2
+GET_PEER_DIALOGS = 0xE470BCFD
+GET_USERS = 0x0D91A548
+GET_FULL_USER = 0xB60F5918
+GET_PEER_SETTINGS = 0xEFD9A6A2
+GET_CONTACTS = 0x5DD69E12
+RESOLVE_USERNAME = 0x725AFBBC
+SEARCH_CONTACTS = 0x05F58D0F
 SEND = 0xFEF48F62
 GET_HISTORY = 0x4423E6C5
 LOOKUP = 0x63C66506
@@ -22,6 +29,19 @@ DIALOG_FILTERS = 0x2AD93719
 DEFAULT_FILTER = 0x363293AE
 PEER_DIALOGS = 0xA749F3E5
 INPUT_PEER_EMPTY = 0x7F3B18EA
+INPUT_PEER_SELF = 0x7DA07EC9
+INPUT_DIALOG_PEER = 0xFCAAFEB7
+INPUT_USER = 0xF21158C6
+INPUT_USER_SELF = 0xF7C1B13F
+CONTACTS = 0xEAE87E42
+CONTACT = 0x145ADE0B
+RESOLVED_PEER = 0x7F077AD9
+FOUND = 0xB3134D9D
+USER_FULL = 0x3B6D152E
+FULL = 0x12C774AD
+PEER_SETTINGS = 0x6880B94D
+SETTINGS = 0x2441C84B
+TRUE = 0x997275B5
 SENT = 0x9015E101
 HISTORY = 0x1D73E7EA
 PAGE = 0x5F206716
@@ -37,6 +57,7 @@ INPUT_MESSAGE_ID = 0xA676A322
 VECTOR = 0x1CB5C415
 
 PEOPLE = {101: 'Ada', 202: 'Bo'}
+USERNAMES = {101: 'local_ada', 202: 'local_bo'}
 PEER_REFS = {(101, 202): 90000000001, (202, 101): 90000000002}
 
 
@@ -72,18 +93,25 @@ def input_peer(actor, uid):
     return tag(INPUT_PEER) + long(uid) + long(PEER_REFS[actor, uid])
 
 
-def users(actor):
-    def user(uid):
-        flags = 2 | (1024 if uid == actor else 1)
-        ref = b'' if uid == actor else long(PEER_REFS[actor, uid])
-        return tag(0xB1B8CC83) + ints(flags, 0) + long(uid) + ref + string(PEOPLE[uid])
-    return vector(user(uid) for uid in PEOPLE)
+def user(actor, uid):
+    flags = 0x40A if uid == actor else 0x180B
+    ref = b'' if uid == actor else long(PEER_REFS[actor, uid])
+    return (tag(0xB1B8CC83) + ints(flags, 0x10) + long(uid) + ref
+            + string(PEOPLE[uid]) + string(USERNAMES[uid]))
+
+
+def users(actor, ids=PEOPLE):
+    return vector(user(actor, uid) for uid in ids)
 
 
 def message(actor, row):
-    flags = 256 | (2 if actor == row['src'] else 0)
+    outgoing = actor == row['src']
+    conversation = row['dst'] if outgoing else row['src']
+    flags = 256 | (2 if outgoing else 0)
+    if 'silent' in row.keys() and row['silent']:
+        flags |= 1 << 13
     return (tag(0x7600B9D3) + ints(flags, 0, row['mid']) + peer(row['src'])
-            + peer(row['dst']) + ints(row['stamp']) + string(row['body']))
+            + peer(conversation) + ints(row['stamp']) + string(row['body']))
 
 
 def state(pts, date, unread):
@@ -94,8 +122,7 @@ def dialogs(actor, other, top, inbox, outbox, unread):
     entry = (tag(DIALOG) + ints(0) + peer(other)
              + ints(top['mid'], inbox, outbox, unread, 0, 0, 0)
              + tag(NOTIFY_SETTINGS) + ints(0))
-    return (tag(DIALOGS) + ints(0) + vector([entry]) + vector([message(actor, top)])
-            + vector() + users(actor))
+    return vector([entry]) + vector([message(actor, top)]) + vector() + users(actor)
 
 
 class Reader:
@@ -133,12 +160,31 @@ class Reader:
             raise ValueError('bad TL padding')
         return result
 
-    def other(self, actor):
-        if self.u32() != INPUT_PEER:
-            raise ValueError('only inputPeerUser is supported')
+    def count(self, maximum):
+        if self.u32() != VECTOR:
+            raise ValueError('expected a vector')
+        count = self.i32()
+        if not 0 <= count <= maximum:
+            raise ValueError('invalid vector size')
+        return count
+
+    def identity(self, actor, user=False):
+        kind = self.u32()
+        if kind == (INPUT_USER_SELF if user else INPUT_PEER_SELF):
+            return actor
+        if kind != (INPUT_USER if user else INPUT_PEER):
+            raise ValueError('expected a user reference')
         uid, ref = self.i64(), self.i64()
+        if uid == actor and ref == 0:
+            return actor
         if PEER_REFS.get((actor, uid)) != ref:
             raise PermissionError('unknown fixture peer')
+        return uid
+
+    def other(self, actor):
+        uid = self.identity(actor)
+        if uid == actor:
+            raise PermissionError('expected the other account')
         return uid
 
     def finish(self):
@@ -155,6 +201,57 @@ def check_dialogs(reader):
     if not 1 <= reader.i32() <= 100 or reader.i64():
         raise ValueError('invalid dialog limit or hash')
     reader.finish()
+
+
+def peer_dialogs(reader, actor):
+    others = set()
+    for _ in range(reader.count(100)):
+        if reader.u32() != INPUT_DIALOG_PEER:
+            raise ValueError('expected inputDialogPeer')
+        others.add(reader.identity(actor))
+    reader.finish()
+    return others - {actor}
+
+
+def directory(actor, op, reader):
+    if op == GET_USERS:
+        ids = [reader.identity(actor, user=True) for _ in range(reader.count(100))]
+        result = users(actor, ids)
+    elif op == GET_CONTACTS:
+        reader.i64()
+        ids = [uid for uid in PEOPLE if uid != actor]
+        contacts = vector(tag(CONTACT) + long(uid) + tag(TRUE) for uid in ids)
+        result = tag(CONTACTS) + contacts + ints(len(ids)) + users(actor, ids)
+    elif op == GET_FULL_USER:
+        uid = reader.identity(actor, user=True)
+        full = (tag(FULL) + ints(0, 0) + long(uid) + tag(SETTINGS) + ints(0)
+                + tag(NOTIFY_SETTINGS) + ints(0, 0))
+        result = tag(USER_FULL) + full + vector() + users(actor, [uid])
+    elif op == GET_PEER_SETTINGS:
+        uid = reader.identity(actor)
+        result = tag(PEER_SETTINGS) + tag(SETTINGS) + ints(0) + vector() + users(actor, [uid])
+    elif op == RESOLVE_USERNAME:
+        flags = reader.u32()
+        if flags & ~1:
+            raise ValueError('unsupported username flags')
+        name = reader.text().removeprefix('@').casefold()
+        if flags & 1:
+            reader.text()
+        uid = next((i for i in PEOPLE if USERNAMES[i] == name), None)
+        if uid is None:
+            raise PermissionError('unknown fixture username')
+        result = tag(RESOLVED_PEER) + peer(uid) + vector() + users(actor, [uid])
+    elif op == SEARCH_CONTACTS:
+        flags, q, limit = reader.u32(), reader.text().removeprefix('@').casefold(), reader.i32()
+        if flags & ~3 or limit < 1:
+            raise ValueError('invalid contact search')
+        ids = [uid for uid in PEOPLE if not flags and uid != actor
+               and (q in PEOPLE[uid].casefold() or q in USERNAMES[uid])][:limit]
+        result = tag(FOUND) + vector(peer(i) for i in ids) + vector() * 2 + users(actor, ids)
+    else:
+        raise ValueError(f'unsupported RPC 0x{op:08x}')
+    reader.finish()
+    return result
 
 
 @dataclass(frozen=True)
@@ -195,6 +292,6 @@ def decode_difference(reader, constructor):
     reader.finish()
     if pts < 1 or limit < 1 or (total is not None and total < 0) or date < 0:
         raise ValueError('invalid difference cursor')
-    if qts != 0 or (qts_limit is not None and qts_limit < 1):
+    if qts not in (-1, 0) or (qts_limit is not None and qts_limit < 1):
         raise ValueError('only the ordinary message stream is supported')
     return Cursor(pts, min(limit, 100), total, date)

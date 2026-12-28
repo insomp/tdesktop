@@ -391,9 +391,11 @@ void start() {
 	Assert(LogsData == nullptr);
 
 	auto &launcher = Core::Launcher::Instance();
+#ifndef TDESKTOP_LOCAL_LAB
 	if (!launcher.checkPortableVersionFolder()) {
 		return;
 	}
+#endif
 
 	LogsData = new LogsDataFields();
 	if (cWorkingDir().isEmpty()) {
@@ -449,12 +451,14 @@ void start() {
 		return;
 	}
 
+#ifndef TDESKTOP_LOCAL_LAB
 #ifdef Q_OS_WIN
 	if (cWorkingDir() == psAppDataPath()) { // fix old "Telegram Win (Unofficial)" version
 		MoveOldDataFiles(psAppDataPathOld());
 	}
 #elif !defined Q_OS_MACOS && !defined _DEBUG // fix first version
 	MoveOldDataFiles(launcher.initialWorkingDir());
+#endif
 #endif
 
 	if (LogsInMemory) {

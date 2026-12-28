@@ -92,7 +92,11 @@ constexpr auto kChannelGetDifferenceLimit = 100;
 constexpr auto kWaitForChannelGetDifference = crl::time(1000);
 
 // If nothing is received in 1 min we ping.
+#ifdef TDESKTOP_LOCAL_LAB
+constexpr auto kNoUpdatesTimeout = 500;
+#else
 constexpr auto kNoUpdatesTimeout = 60 * 1000;
+#endif
 
 // If nothing is received in 1 min when was a sleepmode we ping.
 constexpr auto kNoUpdatesAfterSleepTimeout = 60 * crl::time(1000);
@@ -281,10 +285,7 @@ Updates::Updates(not_null<Main::Session*> session)
 		mtpNewSessionCreated();
 	}, _lifetime);
 
-	api().request(MTPupdates_GetState(
-	)).done([=](const MTPupdates_State &result) {
-		stateDone(result);
-	}).send();
+	requestInitialState();
 
 	using namespace rpl::mappers;
 	session->changes().peerUpdates(
@@ -542,6 +543,17 @@ void Updates::applyChannelTopMessageHint(
 		history->topMessageHintLoaded(id, message);
 	}).fail([=] {
 		history->topMessageHintLoaded(id, nullptr);
+	}).send();
+}
+
+void Updates::requestInitialState() {
+	api().request(MTPupdates_GetState(
+	)).done([=](const MTPupdates_State &result) {
+		stateDone(result);
+#ifdef TDESKTOP_LOCAL_LAB
+	}).fail([=](const MTP::Error &) {
+		_noUpdatesTimer.callOnce(1000);
+#endif
 	}).send();
 }
 
@@ -863,7 +875,15 @@ void Updates::getChannelDifference(
 }
 
 void Updates::sendPing() {
+#ifdef TDESKTOP_LOCAL_LAB
+	if (!_ptsWaiter.current()) {
+		requestInitialState();
+	} else {
+		getDifference();
+	}
+#else
 	_session->mtp().ping();
+#endif
 }
 
 void Updates::addActiveChat(rpl::producer<PeerData*> chat) {

@@ -1,8 +1,61 @@
-# Connect Desktop to the local test backend
+# Chat in Telegram Desktop with a private test backend
 
-This branch exercises a private text conversation using **Telegram Desktop’s own generated C++ types**. The native test launches a Python child process, sends binary TL requests through its standard input and parses the replies with the client’s generated response classes. The test never starts Telegram’s launcher, reads a profile or opens a network listener.
+Use the **local build** to open two copies of the real Desktop UI. Ada (101) and Bo (202) share one conversation. Click the other person's name, type a short plain-text message and press Enter. The other window checks for changes every half second. Open the conversation there to send a read receipt, then reply.
 
-The normal desktop executable is unchanged. It still uses Telegram’s network. No production account, phone number, API key or session file belongs in this test.
+Use only synthetic messages. Anyone with access to the database or an actor's socket can act as that account. The service stores plaintext. It has no account authentication or end-to-end encryption. Attachments, formatting, replies to specific messages, group chats, real contacts, calling and most settings are outside this prototype. Unsupported requests fail locally.
+
+## Build and run on Linux x86-64
+
+Use a fresh checkout of `independent-backend` with its submodules, Python 3.10+ with SQLite, and the [Desktop Linux build environment](../../docs/building-linux.md). Run the following from the source root inside the build environment. Use a dedicated output directory or checkout so a regular build cannot be mistaken for this one.
+
+```sh
+python3 -B Telegram/configure.py -D CMAKE_CONFIGURATION_TYPES=Debug \
+  -D 'CMAKE_C_FLAGS_DEBUG=-O0 -g0' -D 'CMAKE_CXX_FLAGS_DEBUG=-O0 -g0' \
+  -D TDESKTOP_LOCAL_LAB=ON
+cmake --build out --config Debug --target Telegram
+```
+
+In a Linux graphical session, use the launcher from the same branch.
+
+```sh
+python3 -B tools/independent_backend/chat.py --desktop out/Debug/Telegram
+```
+
+The launcher checks for markers from the dedicated build before starting either window. An ordinary Desktop build still connects to Telegram. The local build starts with fresh temporary profiles and no Telegram credentials, data center connections, automatic updates or crash uploads. On Linux it also refuses to start if it cannot block IPv4 and IPv6 socket creation in the client and its child processes. The setting applies only to those processes.
+
+The first launch seeds a single read welcome message. History stays in `local-chat/messages.sqlite3` next to the binary. Choose a different, unused `--database /absolute/path/messages.sqlite3` to start fresh. To run just one window, add `--actor 101` or `--actor 202`. Close the app fully before restarting. Each launch discards the temporary UI profile on clean shutdown.
+
+## Separate backend process
+
+For a test with an independent service, create a private directory in the Linux filesystem. Start two listeners as the same OS user on the backend machine. Each pins its own actor and uses the same database. Keep both running.
+
+```sh
+dir=$(mktemp -d)
+echo "$dir"
+python3 -B tools/independent_backend/serve.py --database "$dir/chat.db" --actor 101 --socket "$dir/ada.sock" &
+python3 -B tools/independent_backend/serve.py --database "$dir/chat.db" --actor 202 --socket "$dir/bo.sock" &
+```
+
+To test on the same host, open both clients against the sockets.
+
+```sh
+python3 -B tools/independent_backend/chat.py --desktop out/Debug/Telegram --actor 101 --socket "$dir/ada.sock" &
+python3 -B tools/independent_backend/chat.py --desktop out/Debug/Telegram --actor 202 --socket "$dir/bo.sock"
+```
+
+For **two trusted Linux machines** with existing SSH access, use [OpenSSH local socket forwarding](https://man.openbsd.org/ssh.1#L) outside Desktop. On Ada's machine, replace `test-host` with the SSH host and `/absolute/backend/dir` with the printed directory on that host. Use an unused socket path in a private directory and leave the SSH session open.
+
+```sh
+client=$(mktemp -d)
+echo "$client"
+ssh -N -o ExitOnForwardFailure=yes -L "$client/chat.sock:/absolute/backend/dir/ada.sock" test-host
+```
+
+In another terminal, set `client` to the printed local directory and run the following. On Bo's computer, repeat using `bo.sock` and actor `202`. The server opens no public TCP port. This assumes trusted testers with access to their respective sockets. It provides no user registration or protection against someone with access to the other socket or the shared database.
+
+```sh
+python3 -B tools/independent_backend/chat.py --desktop out/Debug/Telegram --actor 101 --socket "$client/chat.sock"
+```
 
 ## Run the Python tests
 
@@ -53,8 +106,8 @@ out/test_independent_backend/test_independent_backend python3 tools/independent_
 
 [IndependentBackend](../../Telegram/SourceFiles/mtproto/independent_backend.h) accepts a local pipe and a typed request. It serializes the boxed request and only accepts a complete, correctly typed reply. It stops using a pipe after a framing or decoding failure or timeout. The [native test](../../Telegram/SourceFiles/tests/test_independent_backend.cpp) owns the child process and uses the adapter synchronously, outside the desktop event loop.
 
-The [bridge](bridge.py) reads a fixture ID, a space and hexadecimal TL bytes on each line. It writes `OK <hex>` or `ERR <code>`. The two synthetic IDs are 101 and 202. This is test selection with **no authentication**. Both actors share one in-memory database, which disappears on process exit. Requests support only a subset of flags, one direct chat, the first main-folder page and pull-based synchronization.
+The [bridge](bridge.py) reads a fixture ID, a space and hexadecimal TL bytes on each line. It writes `OK <hex>` or `ERR <code>`. With no arguments the low-level test shares one in-memory database. The UI runs a [worker](../../Telegram/SourceFiles/mtproto/local_lab.cpp) per client and dispatches typed responses through Desktop's existing callbacks. The worker launches the bridge with a fixed actor and a shared SQLite file or a local socket. It never falls back to a Telegram data center.
 
-## Before connecting the main window
+## Delivery limits
 
-The next step is to give a separate test profile its own session lifecycle and asynchronous request routing. Preserve cancellation and typed callbacks, disable Telegram discovery and update fallbacks for that profile, then connect a chat list and composer. Verify no external traffic before using any real data. A deployed service would also need authenticated accounts, conversation permissions, durable storage, encrypted transport and a reviewed message privacy design.
+Two sends with the same actor and random ID identify the same message. If the service commits a send but the connection breaks before the acknowledgment, the client can show a failed send even though the other user received it. Check the conversation before sending the same text again. The test backend handles just one direct chat, the first main-folder page and a subset of TL flags.

@@ -338,10 +338,12 @@ void Application::run() {
 
 	refreshGlobalProxy(); // Depends on app settings being read.
 
+#ifndef TDESKTOP_LOCAL_LAB
 	if (const auto old = Local::oldSettingsVersion(); old < AppVersion) {
 		autoRegisterUrlScheme();
 		Platform::NewVersionLaunched(old);
 	}
+#endif
 
 	if (cAutoStart() && !Platform::AutostartSupported()) {
 		cSetAutoStart(false);
@@ -2264,6 +2266,9 @@ void Application::startShortcuts() {
 }
 
 void Application::RegisterUrlScheme() {
+#ifdef TDESKTOP_LOCAL_LAB
+	return;
+#endif
 	const auto arguments = Launcher::Instance().customWorkingDir()
 		? u"-workdir \"%1\""_q.arg(cWorkingDir())
 		: QString();

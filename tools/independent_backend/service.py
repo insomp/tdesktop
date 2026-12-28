@@ -5,23 +5,30 @@ import wire as w
 
 
 class Lab:
-    def __init__(self, path=':memory:', clock=time.time):
+    def __init__(self, path=':memory:', clock=time.time, *, welcome=False):
         self.clock = clock
         self.db = db = sqlite3.connect(path)
         db.row_factory = sqlite3.Row
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS messages (
-                mid INTEGER PRIMARY KEY, src INTEGER, dst INTEGER, rid INTEGER,
-                body TEXT, stamp INTEGER, UNIQUE(src,rid));
-            CREATE TABLE IF NOT EXISTS accounts (
-                uid INTEGER PRIMARY KEY, pts INTEGER, seen INTEGER, unread INTEGER);
-            CREATE TABLE IF NOT EXISTS events (
-                uid INTEGER, pts INTEGER, kind TEXT, mid INTEGER, stamp INTEGER,
-                unread INTEGER, PRIMARY KEY(uid,pts));
-        """)
         with db:
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS messages (
+                    mid INTEGER PRIMARY KEY, src INTEGER, dst INTEGER, rid INTEGER,
+                    body TEXT, stamp INTEGER, silent INTEGER DEFAULT 0, UNIQUE(src,rid));
+                CREATE TABLE IF NOT EXISTS accounts (
+                    uid INTEGER PRIMARY KEY, pts INTEGER, seen INTEGER, unread INTEGER);
+                CREATE TABLE IF NOT EXISTS events (
+                    uid INTEGER, pts INTEGER, kind TEXT, mid INTEGER, stamp INTEGER,
+                    unread INTEGER, PRIMARY KEY(uid,pts));
+            """)
+            if 'silent' not in {row['name'] for row in db.execute('PRAGMA table_info(messages)')}:
+                db.execute('ALTER TABLE messages ADD COLUMN silent INTEGER DEFAULT 0')
             db.executemany("INSERT OR IGNORE INTO accounts VALUES (?,1,0,0)",
                            [(uid,) for uid in w.PEOPLE])
+            if welcome and not db.execute('SELECT 1 FROM messages LIMIT 1').fetchone():
+                now = int(clock())
+                self._send(202, 101, 'Welcome to the local chat.', None, now)
+                self._read(101, 202, 0, now)
 
     def close(self):
         self.db.close()
@@ -36,11 +43,11 @@ class Lab:
                         (uid, a['pts'], kind, mid, stamp, a['unread']))
         return a['pts']
 
-    def _send(self, actor, dst, body, rid, now):
+    def _send(self, actor, dst, body, rid, now, silent=False):
         old = self.db.execute('SELECT * FROM messages WHERE src=? AND rid=?',
                               (actor, rid)).fetchone()
         if old:
-            if old['dst'] != dst or old['body'] != body:
+            if old['dst'] != dst or old['body'] != body or old['silent'] != silent:
                 raise ValueError('conflicting random_id')
             mid, now = old['mid'], old['stamp']
             pts = self.db.execute(
@@ -48,8 +55,8 @@ class Lab:
                 (actor, mid)).fetchone()[0]
         else:
             mid = self.db.execute(
-                'INSERT INTO messages(src,dst,rid,body,stamp) VALUES (?,?,?,?,?)',
-                (actor, dst, rid, body, now)).lastrowid
+                'INSERT INTO messages(src,dst,rid,body,stamp,silent) VALUES (?,?,?,?,?,?)',
+                (actor, dst, rid, body, now, silent)).lastrowid
             self.db.execute('UPDATE accounts SET unread=unread+1 WHERE uid=?', (dst,))
             pts = self._event(actor, 'new', mid, now)
             self._event(dst, 'new', mid, now)
@@ -71,12 +78,19 @@ class Lab:
         self._event(other, 'out', mid, now)
         return w.tag(w.AFFECTED) + w.ints(pts, 1)
 
-    def _history(self, actor, other, offset, limit):
+    def _history(self, actor, other, offset, date, add, limit, high, low):
         scope = ' FROM messages WHERE ((src=? AND dst=?) OR (src=? AND dst=?))'
         args = (actor, other, other, actor)
         total = self.db.execute('SELECT count(*)' + scope, args).fetchone()[0]
-        rows = self.db.execute('SELECT *' + scope +
-            ' AND (?=0 OR mid<?) ORDER BY mid DESC LIMIT ?', args + (offset, offset, limit)).fetchall()
+        start = add
+        if offset or date:
+            boundary = ' AND mid>=?' if offset else ' AND stamp>=?'
+            start += self.db.execute('SELECT count(*)' + scope + boundary,
+                                     args + (offset or date,)).fetchone()[0]
+        length = max(0, limit + min(0, start))
+        rows = self.db.execute('SELECT *' + scope + ' ORDER BY mid DESC LIMIT ? OFFSET ?',
+                               args + (length, max(0, start))).fetchall()
+        rows = [m for m in rows if m['mid'] > low and (not high or m['mid'] < high)]
         head = w.tag(w.HISTORY) if len(rows) == total else w.tag(w.PAGE) + w.ints(0, total)
         return (head + w.vector(w.message(actor, m) for m in rows)
                 + w.vector() + w.vector() + w.users(actor))
@@ -86,7 +100,7 @@ class Lab:
             'SELECT * FROM messages WHERE src=? OR dst=? ORDER BY mid DESC LIMIT 1',
             (actor, actor)).fetchone()
         if not top:
-            return w.tag(w.DIALOGS) + w.ints(0) + w.vector() * 4
+            return w.vector() * 4
         other = top['dst'] if top['src'] == actor else top['src']
         account = self._account(actor)
         return w.dialogs(actor, other, top, account['seen'], self._account(other)['seen'],
@@ -110,7 +124,7 @@ class Lab:
             return w.tag(w.EMPTY) + w.ints(now, 0)
         if cursor.total is not None and gap > cursor.total:
             return w.tag(w.TOO_LONG) + w.ints(remote)
-        rows = self.db.execute("""SELECT e.*, m.src, m.dst, m.body
+        rows = self.db.execute("""SELECT e.*, m.src, m.dst, m.body, m.silent
             FROM events e JOIN messages m USING(mid)
             WHERE e.uid=? AND pts>? ORDER BY pts LIMIT ?""",
             (actor, cursor.pts, cursor.limit)).fetchall()
@@ -136,40 +150,46 @@ class Lab:
         if actor not in w.PEOPLE:
             raise PermissionError('unknown fixture actor')
         r = w.Reader(request)
-        op, now = r.u32(), int(self.clock())
+        op = r.u32()
         with self.db:
-            self.db.execute('BEGIN IMMEDIATE')
-            if op in (w.GET_STATE, w.GET_PINNED_DIALOGS):
-                if op == w.GET_PINNED_DIALOGS and r.i32() != 0:
+            self.db.execute('BEGIN IMMEDIATE' if op in (w.SEND, w.READ) else 'BEGIN')
+            now = int(self.clock())
+            if op in (w.GET_STATE, w.GET_PINNED_DIALOGS, w.GET_PEER_DIALOGS):
+                include = False
+                if op == w.GET_PEER_DIALOGS:
+                    include = w.peer_dialogs(r, actor)
+                elif op == w.GET_PINNED_DIALOGS and r.i32() != 0:
                     raise ValueError('only the main folder is supported')
                 r.finish()
                 a = self._account(actor)
                 state = w.state(a['pts'], now, a['unread'])
                 if op == w.GET_STATE:
                     return state
-                return w.tag(w.PEER_DIALOGS) + w.ints(0) + w.vector() * 4 + state
+                data = self._dialogs(actor) if include else w.vector() * 4
+                return w.tag(w.PEER_DIALOGS) + w.ints(0) + data + state
             if op == w.GET_DIALOGS:
                 w.check_dialogs(r)
-                return self._dialogs(actor)
+                return w.tag(w.DIALOGS) + w.ints(0) + self._dialogs(actor)
             if op == w.GET_DIALOG_FILTERS:
                 r.finish()
                 return w.tag(w.DIALOG_FILTERS) + w.ints(0) + w.vector([w.tag(w.DEFAULT_FILTER)])
             if op == w.SEND:
-                if r.u32() & ~2:
+                flags = r.u32()
+                if flags & ~0xE2:
                     raise ValueError('unsupported send flags')
                 other, body, rid = r.other(actor), r.text(), r.i64()
                 r.finish()
                 if not body.strip() or len(body) > 4096:
                     raise ValueError('unsupported text size')
-                return self._send(actor, other, body, rid, now)
+                return self._send(actor, other, body, rid, now, silent=bool(flags & 32))
             if op == w.GET_HISTORY:
                 other = r.other(actor)
                 offset, date, add, limit, high, low = (r.i32() for _ in range(6))
-                cache = r.i64()
+                r.i64()
                 r.finish()
-                if any((date, add, high, low, cache)) or offset < 0 or not 1 <= limit <= 100:
-                    raise ValueError('only backward history pages without cache supported')
-                return self._history(actor, other, offset, limit)
+                if min(offset, date, high, low) < 0 or not 1 <= limit <= 100:
+                    raise ValueError('invalid history offset or limit')
+                return self._history(actor, other, offset, date, add, limit, high, low)
             if op in (w.LOOKUP, w.LOOKUP_ANDROID):
                 return self._lookup(actor, w.decode_ids(r, op))
             if op == w.READ:
@@ -178,4 +198,4 @@ class Lab:
                 return self._read(actor, other, upto, now)
             if op in (w.DIFF, w.DIFF_ANDROID):
                 return self._sync(actor, w.decode_difference(r, op), now)
-            raise ValueError(f'unsupported RPC 0x{op:08x}')
+            return w.directory(actor, op, r)

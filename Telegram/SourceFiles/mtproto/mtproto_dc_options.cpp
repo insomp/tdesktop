@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "mtproto/mtproto_dc_options.h"
+#include "mtproto/local_lab.h"
 
 #include "mtproto/details/mtproto_rsa_public_key.h"
 #include "mtproto/facade.h"
@@ -166,6 +167,9 @@ bool DcOptions::isTestMode() const {
 void DcOptions::constructFromBuiltIn() {
 	WriteLocker lock(this);
 	_data.clear();
+	if (LocalLab::Enabled()) {
+		return;
+	}
 
 	readBuiltInPublicKeys();
 

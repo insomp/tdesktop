@@ -9,6 +9,14 @@ init_non_host_target(td_mtproto)
 add_library(tdesktop::td_mtproto ALIAS td_mtproto)
 
 target_precompile_headers(td_mtproto PRIVATE ${src_loc}/mtproto/mtproto_pch.h)
+if (TDESKTOP_LOCAL_LAB)
+    nice_target_sources(td_mtproto ${src_loc}
+    PRIVATE
+        mtproto/independent_backend.h
+        mtproto/local_lab.cpp
+        mtproto/local_lab.h
+    )
+endif()
 nice_target_sources(td_mtproto ${src_loc}
 PRIVATE
     mtproto/details/mtproto_abstract_socket.cpp

@@ -23,6 +23,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QStandardPaths>
 #include <QtCore/QLibraryInfo>
 
+#ifdef TDESKTOP_LOCAL_LAB
+#include "mtproto/local_lab.h"
+#include <QtCore/QTemporaryDir>
+#include <cstdio>
+#endif
+
 extern "C" {
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
@@ -384,7 +390,37 @@ void Launcher::initHighDpi() {
 }
 
 int Launcher::exec() {
+#ifdef TDESKTOP_LOCAL_LAB
+	const auto python = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_PYTHON"));
+	const auto bridge = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_BRIDGE"));
+	const auto db = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_DB"));
+	const auto socket = QFileInfo(qEnvironmentVariable("TDESKTOP_LAB_SOCKET"));
+	const auto useSocket = !qEnvironmentVariableIsEmpty("TDESKTOP_LAB_SOCKET");
+	const auto actor = MTP::LocalLab::Actor();
+	if ((actor != 101 && actor != 202)
+		|| !python.isAbsolute() || !python.isFile() || !python.isExecutable()
+		|| !bridge.isAbsolute() || !bridge.isFile()
+		|| (useSocket
+			? (!socket.isAbsolute() || !socket.exists())
+			: (!db.isAbsolute() || !db.isFile()))) {
+		std::fprintf(stderr, "Start the local build with tools/independent_backend/chat.py.\n");
+		return 2;
+	}
+	auto profile = QTemporaryDir(QDir::tempPath() + u"/td-local-XXXXXX"_q);
+	if (!profile.isValid()) {
+		return 2;
+	}
+#endif
 	init();
+#ifdef TDESKTOP_LOCAL_LAB
+	QApplication::setApplicationName(u"DesktopLocalChat"_q);
+	_customWorkingDir = profile.path() + '/';
+	cForceWorkingDir(_customWorkingDir);
+	gNoStartUpdate = true;
+	gKeyFile = u"local%1"_q.arg(actor);
+	gStartUrls.clear();
+	gLaunchMode = LaunchModeNormal;
+#endif
 
 	if (cLaunchMode() == LaunchModeFixPrevious) {
 		return psFixPrevious();
@@ -444,10 +480,16 @@ int Launcher::exec() {
 	Platform::finish();
 	Logs::finish();
 
+#ifdef TDESKTOP_LOCAL_LAB
+	QDir::setCurrent(_initialWorkingDir);
+#endif
 	return result;
 }
 
 bool Launcher::validateCustomWorkingDir() {
+#ifdef TDESKTOP_LOCAL_LAB
+	return false;
+#else
 	if (customWorkingDir()) {
 		if (_customWorkingDir == cWorkingDir()) {
 			_customWorkingDir = QString();
@@ -457,6 +499,7 @@ bool Launcher::validateCustomWorkingDir() {
 		return true;
 	}
 	return false;
+#endif
 }
 
 void Launcher::workingFolderReady() {

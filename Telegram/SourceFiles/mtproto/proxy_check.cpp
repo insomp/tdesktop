@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/proxy_check.h"
 
 #include "mtproto/facade.h"
+#include "mtproto/local_lab.h"
 #include "mtproto/mtproto_dc_options.h"
 
 namespace MTP {
@@ -49,7 +50,7 @@ void StartProxyCheck(
 	using Variants = DcOptions::Variants;
 
 	ResetProxyCheckers(v4, v6);
-	if (proxy.type == ProxyData::Type::Web) {
+	if (LocalLab::Enabled() || proxy.type == ProxyData::Type::Web) {
 		return;
 	}
 	const auto connType = (proxy.type == ProxyData::Type::Http)

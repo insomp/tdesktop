@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/flat_set.h"
 #include "base/invoke_queued.h"
 #include "core/file_utilities.h"
+#include "mtproto/local_lab.h"
 #include "mtproto/web_proxy/web_proxy_frame.h"
 #include "mtproto/web_proxy/web_proxy_webview.h"
 
@@ -1799,6 +1800,9 @@ void Transport::FinishWebview(uint64 generation) {
 }
 
 void Transport::Activate(const ProxyData &proxy) {
+	if (LocalLab::Enabled()) {
+		return;
+	}
 	Expects(QThread::currentThread() == QCoreApplication::instance()->thread());
 	Expects(proxy.type == ProxyData::Type::Web);
 	Expects(proxy.valid());

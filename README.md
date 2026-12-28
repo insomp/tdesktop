@@ -1,9 +1,9 @@
 # Independent backend experiment
 
-This unofficial fork tests Telegram Desktop’s native request and response types
-against an independent, local messaging service. [Run the two-account test](tools/independent_backend/README.md).
-The normal Telegram executable still connects to Telegram. Use only the isolated test
-target for this experiment.
+This unofficial fork can run two Telegram Desktop chat windows against an
+independent SQLite backend. [Start a local chat as Ada and Bo](tools/independent_backend/README.md)
+using the dedicated `TDESKTOP_LOCAL_LAB` build. Ordinary builds still use Telegram.
+Use synthetic text only. The sample accounts have no login or end-to-end encryption.
 
 ## Upstream Telegram Desktop
 

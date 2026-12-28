@@ -26,57 +26,73 @@ public:
 			int actor,
 			const Request &request) {
 		static_assert(tl::is_boxed_v<Request>);
-		static_assert(Q_BYTE_ORDER == Q_LITTLE_ENDIAN);
-		if (!_ready) {
-			return std::nullopt;
-		}
 		auto words = mtpBuffer();
 		request.write(words);
+		const auto reply = exchange(actor, words);
+		if (reply.isEmpty()) {
+			return std::nullopt;
+		}
+		auto result = typename Request::ResponseType();
+		auto from = reply.constData();
+		const auto end = from + reply.size();
+		if (!result.read(from, end) || from != end) {
+			_ready = false;
+			return std::nullopt;
+		}
+		return result;
+	}
+
+	[[nodiscard]] bool ready() const {
+		return _ready;
+	}
+
+	[[nodiscard]] mtpBuffer exchange(
+			int actor,
+			const mtpBuffer &words,
+			int timeout = 10000) {
+		static_assert(Q_BYTE_ORDER == Q_LITTLE_ENDIAN);
+		if (!_ready || words.isEmpty() || words.size() > kMaxRequest / 8) {
+			return {};
+		}
 		const auto bytes = QByteArray::fromRawData(
 			reinterpret_cast<const char*>(words.constData()),
 			words.size() * sizeof(mtpPrime));
 		const auto frame = QByteArray::number(actor) + ' ' + bytes.toHex() + '\n';
 		if (frame.size() > kMaxRequest) {
-			return std::nullopt;
+			return {};
 		}
 
 		// A late response after a timeout must never answer the next request.
 		_ready = false;
-		const auto deadline = QDeadlineTimer(10000);
+		const auto deadline = QDeadlineTimer(timeout);
 		if (_pipe.write(frame) != frame.size()) {
-			return std::nullopt;
+			return {};
 		}
 		while (!_pipe.canReadLine()) {
 			if (_pipe.bytesAvailable() > kMaxReply
 				|| deadline.hasExpired()
 				|| !_pipe.waitForReadyRead(int(deadline.remainingTime()))) {
-				return std::nullopt;
+				return {};
 			}
 		}
 		const auto line = _pipe.readLine(kMaxReply);
 		if (!line.endsWith('\n')) {
-			return std::nullopt;
+			return {};
 		} else if (line.startsWith("ERR ")) {
 			_ready = true;
-			return std::nullopt;
+			return {};
 		} else if (!line.startsWith("OK ")) {
-			return std::nullopt;
+			return {};
 		}
 		const auto hex = line.mid(3, line.size() - 4);
 		const auto payload = QByteArray::fromHex(hex);
 		if (payload.isEmpty()
 			|| payload.size() % sizeof(mtpPrime)
 			|| payload.toHex() != hex) {
-			return std::nullopt;
+			return {};
 		}
-		words.resize(payload.size() / sizeof(mtpPrime));
-		std::memcpy(words.data(), payload.constData(), payload.size());
-		auto result = typename Request::ResponseType();
-		auto from = words.constData();
-		const auto end = from + words.size();
-		if (!result.read(from, end) || from != end) {
-			return std::nullopt;
-		}
+		auto result = mtpBuffer(payload.size() / sizeof(mtpPrime));
+		std::memcpy(result.data(), payload.constData(), payload.size());
 		_ready = true;
 		return result;
 	}

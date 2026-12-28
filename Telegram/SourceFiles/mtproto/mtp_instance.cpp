@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/mtp_instance.h"
 
 #include "mtproto/details/mtproto_dcenter.h"
+#include "mtproto/local_lab.h"
 #include "mtproto/special_config_request.h"
 #include "mtproto/session.h"
 #include "mtproto/mtproto_config.h"
@@ -313,6 +314,9 @@ private:
 
 	Core::SettingsProxy &_proxySettings;
 
+#ifdef TDESKTOP_LOCAL_LAB
+	std::unique_ptr<LocalLab::Transport> _localTransport;
+#endif
 	rpl::lifetime _lifetime;
 
 };
@@ -333,9 +337,18 @@ Instance::Private::Private(
 , _instance(instance)
 , _mode(mode)
 , _config(std::move(fields.config))
-, _networkReachability(base::NetworkReachability::Instance())
+, _networkReachability(LocalLab::Enabled()
+	? nullptr
+	: base::NetworkReachability::Instance())
 , _proxySettings(Core::App().settings().proxy()) {
 	Expects(_config != nullptr);
+
+	if (LocalLab::Enabled()) {
+		_deviceModelDefault = std::move(fields.deviceModel);
+		_systemVersion = std::move(fields.systemVersion);
+		_mainDcIdForced = true;
+		return;
+	}
 
 	const auto idealThreadPoolSize = QThread::idealThreadCount();
 	_fileSessionThreads.resize(2 * std::max(idealThreadPoolSize / 2, 1));
@@ -394,6 +407,12 @@ Instance::Private::Private(
 }
 
 void Instance::Private::start() {
+	if (LocalLab::Enabled()) {
+		if (isKeysDestroyer()) {
+			InvokeQueued(_instance, [=] { _allKeysDestroyed.fire({}); });
+		}
+		return;
+	}
 	if (isKeysDestroyer()) {
 		for (const auto &[shiftedDcId, dc] : _dcenters) {
 			startSession(shiftedDcId);
@@ -409,6 +428,9 @@ void Instance::Private::start() {
 }
 
 void Instance::Private::resolveProxyDomain(const QString &host) {
+	if (LocalLab::Enabled()) {
+		return;
+	}
 	if (!_domainResolver) {
 		_domainResolver = std::make_unique<DomainResolver>([=](
 				const QString &host,
@@ -499,6 +521,9 @@ void Instance::Private::suggestMainDcId(DcId mainDcId) {
 }
 
 void Instance::Private::setMainDcId(DcId mainDcId) {
+	if (LocalLab::Enabled()) {
+		return;
+	}
 	if (!_mainSession) {
 		LOG(("MTP Error: attempting to change mainDcId in an MTP instance without main session."));
 		return;
@@ -532,7 +557,7 @@ rpl::producer<DcId> Instance::Private::mainDcIdValue() const {
 }
 
 void Instance::Private::requestConfig() {
-	if (_configLoader || isKeysDestroyer()) {
+	if (LocalLab::Enabled() || _configLoader || isKeysDestroyer()) {
 		return;
 	}
 	_configLoader = std::make_unique<ConfigLoader>(
@@ -563,7 +588,8 @@ void Instance::Private::badConfigurationError(const ProxyData &proxy) {
 
 void Instance::Private::syncHttpUnixtime() {
 	// Only a fake-TLS MTProto proxy needs this request going around it.
-	if (base::unixtime::http_valid()
+	if (LocalLab::Enabled()
+		|| base::unixtime::http_valid()
 		|| _httpUnixtimeLoader
 		|| (_proxySettings.isEnabled()
 			&& _proxySettings.selected().type != ProxyData::Type::Mtproto)) {
@@ -619,7 +645,7 @@ void Instance::Private::requestConfigIfExpired() {
 }
 
 void Instance::Private::requestCDNConfig() {
-	if (_cdnConfigLoadRequestId || !hasMainDcId()) {
+	if (LocalLab::Enabled() || _cdnConfigLoadRequestId || !hasMainDcId()) {
 		return;
 	}
 	_cdnConfigLoadRequestId = request(
@@ -649,6 +675,9 @@ void Instance::Private::restart(ShiftedDcId shiftedDcId) {
 }
 
 int32 Instance::Private::dcstate(ShiftedDcId shiftedDcId) {
+	if (LocalLab::Enabled()) {
+		return ConnectedState;
+	}
 	if (!shiftedDcId) {
 		Assert(_mainSession != nullptr);
 		return _mainSession->getState();
@@ -666,6 +695,9 @@ int32 Instance::Private::dcstate(ShiftedDcId shiftedDcId) {
 }
 
 QString Instance::Private::dctransport(ShiftedDcId shiftedDcId) {
+	if (LocalLab::Enabled()) {
+		return u"Local pipe"_q;
+	}
 	if (!shiftedDcId) {
 		Assert(_mainSession != nullptr);
 		return _mainSession->transport();
@@ -682,12 +714,19 @@ QString Instance::Private::dctransport(ShiftedDcId shiftedDcId) {
 }
 
 void Instance::Private::ping() {
-	getSession(0)->ping();
+	if (!LocalLab::Enabled()) {
+		getSession(0)->ping();
+	}
 }
 
 void Instance::Private::cancel(mtpRequestId requestId) {
 	if (!requestId) return;
 
+#ifdef TDESKTOP_LOCAL_LAB
+	if (_localTransport) {
+		_localTransport->cancel(requestId);
+	}
+#endif
 	DEBUG_LOG(("MTP Info: Cancel request %1.").arg(requestId));
 	const auto shiftedDcId = queryRequestByDc(requestId);
 	unregisterRequest(requestId);
@@ -705,6 +744,11 @@ void Instance::Private::cancel(mtpRequestId requestId) {
 
 // result < 0 means waiting for such count of ms.
 int32 Instance::Private::state(mtpRequestId requestId) {
+	if (LocalLab::Enabled()) {
+		return (requestId > 0 && getRequest(requestId))
+			? MTP::RequestSending
+			: MTP::RequestSent;
+	}
 	if (requestId > 0) {
 		if (const auto shiftedDcId = queryRequestByDc(requestId)) {
 			const auto session = getSession(std::abs(*shiftedDcId));
@@ -868,6 +912,9 @@ not_null<Dcenter*> Instance::Private::getDcById(
 void Instance::Private::dcPersistentKeyChanged(
 		DcId dcId,
 		const AuthKeyPtr &persistentKey) {
+	if (LocalLab::Enabled()) {
+		return;
+	}
 	dcTemporaryKeyChanged(dcId);
 
 	if (isTemporaryDcId(dcId)) {
@@ -913,6 +960,9 @@ AuthKeysList Instance::Private::getKeysForWrite() const {
 void Instance::Private::addKeysForDestroy(AuthKeysList &&keys) {
 	Expects(isKeysDestroyer());
 
+	if (LocalLab::Enabled()) {
+		return;
+	}
 	for (auto &key : keys) {
 		const auto shiftedDcId = chooseDestroyKeyDcId(key->dcId());
 		_keysForWrite[shiftedDcId] = key;
@@ -1081,6 +1131,25 @@ void Instance::Private::sendRequest(
 		crl::time msCanWait,
 		bool needsLayer,
 		mtpRequestId afterRequestId) {
+#ifdef TDESKTOP_LOCAL_LAB
+	if (!_localTransport) {
+		_localTransport = std::make_unique<LocalLab::Transport>(
+			LocalLab::Actor());
+	}
+	request->requestId = requestId;
+	storeRequest(requestId, request, std::move(callbacks));
+	auto words = mtpBuffer();
+	if (needsLayer && !isKeysDestroyer()) {
+		request.write(words);
+	}
+	_localTransport->send(requestId, std::move(words), [=](mtpBuffer reply) {
+		processCallback({
+			.reply = std::move(reply),
+			.outerMsgId = mtpMsgId(base::unixtime::now()) << 32,
+			.requestId = requestId,
+		});
+	});
+#else
 	const auto session = getSession(shiftedDcId);
 
 	request->requestId = requestId;
@@ -1110,6 +1179,7 @@ void Instance::Private::sendRequest(
 	}
 
 	session->sendPrepared(request, msCanWait);
+#endif
 }
 
 void Instance::Private::registerRequest(
@@ -1313,6 +1383,12 @@ bool Instance::Private::rpcErrorOccured(
 		const Response &response,
 		const FailHandler &onFail,
 		const Error &error) { // return true if need to clean request data
+	if (LocalLab::Enabled()) {
+		if (onFail) {
+			onFail(error, response);
+		}
+		return true;
+	}
 	if (IsDefaultHandledError(error)) {
 		const auto guard = QPointer<Instance>(_instance);
 		if (onFail && onFail(error, response)) {
@@ -1852,6 +1928,7 @@ Session *Instance::Private::findSession(ShiftedDcId shiftedDcId) {
 }
 
 not_null<Session*> Instance::Private::startSession(ShiftedDcId shiftedDcId) {
+	Expects(!LocalLab::Enabled());
 	Expects(BareDcId(shiftedDcId) != 0);
 
 	const auto dc = getDcById(shiftedDcId);
@@ -2055,6 +2132,9 @@ void Instance::Private::clearGlobalHandlers() {
 }
 
 void Instance::Private::prepareToDestroy() {
+#ifdef TDESKTOP_LOCAL_LAB
+	_localTransport.reset();
+#endif
 	// It accesses Instance in destructor, so it should be destroyed first.
 	_configLoader.reset();
 
@@ -2364,7 +2444,9 @@ void Instance::sendRequest(
 }
 
 void Instance::sendAnything(ShiftedDcId shiftedDcId, crl::time msCanWait) {
-	_private->getSession(shiftedDcId)->sendAnything(msCanWait);
+	if (!LocalLab::Enabled()) {
+		_private->getSession(shiftedDcId)->sendAnything(msCanWait);
+	}
 }
 
 rpl::lifetime &Instance::lifetime() {
